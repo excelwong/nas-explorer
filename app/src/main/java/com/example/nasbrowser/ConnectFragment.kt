@@ -83,6 +83,10 @@ class ConnectFragment : Fragment() {
                 )
             )
 
+            // Honour the checkbox for the per-host LAN credential store as well, not just the
+            // single "current connection" record in PrefsStore.
+            vm.rememberCredentials = remember
+
             // No share name is required: after connecting we automatically list the server's
             // shares (the "root directory") and the user taps one to enter it.
             vm.connect(ConnectionParams(host, user, pass, domain))

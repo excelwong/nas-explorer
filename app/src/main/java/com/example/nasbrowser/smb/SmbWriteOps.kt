@@ -52,6 +52,17 @@ object SmbWriteOps {
         ds.mkdir(smbPath(join(parent, name)))
     }
 
+    /** Create a folder only when missing; used when a pasted directory is merged into an existing one. */
+    fun mkdirIfMissing(ds: DiskShare, path: String) {
+        val p = smbPath(path)
+        if (!ds.folderExists(p)) ds.mkdir(p)
+    }
+
+    /** Remove a just-created destination tree after a cancelled directory paste. */
+    fun removeDir(ds: DiskShare, path: String) {
+        try { ds.rmdir(smbPath(path), true) } catch (_: Exception) {}
+    }
+
     /** Physical removal — used only by "彻底删除" in the recycle bin. */
     fun delete(ds: DiskShare, entry: SmbEntry) {
         val path = smbPath(entry.path)

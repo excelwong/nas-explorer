@@ -13,6 +13,7 @@ import com.example.nasbrowser.model.TransferState
 import com.example.nasbrowser.model.ViewMode
 import com.example.nasbrowser.smb.AnalysisResult
 import com.example.nasbrowser.smb.DiskSpace
+import com.example.nasbrowser.smb.ParallelDownloader
 import com.example.nasbrowser.smb.SmbClientManager
 import com.example.nasbrowser.smb.SmbConnectionPool
 import com.example.nasbrowser.smb.SmbEntry
@@ -22,13 +23,16 @@ import com.example.nasbrowser.smb.SmbWriteOps
 import com.example.nasbrowser.util.ClipboardState
 import com.example.nasbrowser.util.ConflictAnswer
 import com.example.nasbrowser.util.ConflictDecision
+import com.example.nasbrowser.util.CredentialStore
 import com.example.nasbrowser.util.CrossPasteResult
+import com.example.nasbrowser.util.LanCredential
+import com.example.nasbrowser.util.LanDevice
+import com.example.nasbrowser.util.LanStore
 import com.example.nasbrowser.util.PasteCancelledException
 import com.example.nasbrowser.util.PasteProgress
 import com.example.nasbrowser.util.PasteSpec
 import com.example.nasbrowser.util.PasteSummary
 import com.example.nasbrowser.util.PasteTaskItem
-import com.example.nasbrowser.util.PrefsStore
 import com.example.nasbrowser.util.RecycleItem
 import com.example.nasbrowser.util.RecycleStore
 import com.example.nasbrowser.util.TransferRepository
@@ -53,6 +57,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileInputStream
+import java.io.RandomAccessFile
 import java.util.EnumSet
 import java.util.LinkedHashMap
 import java.util.UUID
@@ -68,12 +73,20 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
     companion object {
         /** Connection-pool size for *browsing* (separate from the download service's pool). */
         const val CONCURRENCY = 4
-        /** Application-side read buffer for SMB file transfers (1 MB -> big READs, fewer round-trips). */
-        private const val READ_BUF = 1024 * 1024
+        /** Application-side read buffer for SMB transfers. 4 MB matches smbj's negotiated buffer
+         *  so each READ pulls the maximum the server allows — 4x fewer round-trips on Tailscale. */
+        private const val READ_BUF = 4 * 1024 * 1024
     }
 
     private val _connection = MutableStateFlow<ConnectionParams?>(null)
     val connection = _connection.asStateFlow()
+
+    /**
+     * Whether a successful session should be remembered as a per-host LAN credential. Bookmark
+     * logins always want this; the manual connect screen sets it from its 记住密码 checkbox.
+     */
+    @Volatile
+    var rememberCredentials: Boolean = true
 
     /** The share currently being browsed, or null when showing the server's share list (root). */
     private val _currentShare = MutableStateFlow<String?>(null)
@@ -361,6 +374,30 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
         pool = SmbConnectionPool(params.host, params.username, params.password, params.domain, CONCURRENCY)
         _dialect.value = m.negotiatedDialect
         _connection.value = params
+
+        // A LAN bookmark can auto-login next time only if we remember these details. Save them
+        // AFTER m.connect() succeeded, so a wrong password never becomes the remembered one.
+        // An empty password never replaces an already-saved real one (e.g. a stale restored tab).
+        if (rememberCredentials) try {
+            val app = getApplication<Application>()
+            val old = CredentialStore.find(app, params.host)
+            if (params.password.isNotEmpty() || old == null) {
+                CredentialStore.save(
+                    app,
+                    LanCredential(params.host, params.username, params.domain, params.password)
+                )
+            }
+            if (params.host.isNotBlank()) {
+                LanStore.add(
+                    app,
+                    (LanStore.byHost(app, params.host)?.copy(
+                        username = params.username, domain = params.domain
+                    ) ?: LanDevice(params.host, params.host, params.username, params.domain))
+                )
+            }
+        } catch (_: Exception) {
+            // Failure to persist credentials must never fail an otherwise valid connection.
+        }
     }
 
     /** List the server's shares as the "root directory". Falls back to manual entry on failure. */
@@ -589,19 +626,24 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** 复制 / 剪切: stream files into [targetDir] (a path inside the current share). */
+    /** 复制 / 剪切: stream files and whole directories into [targetDir] inside the current share. */
     fun copyOrMove(entries: List<SmbEntry>, targetDir: String, move: Boolean, done: (Throwable?) -> Unit) {
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 val p = pool ?: throw IllegalStateException("尚未连接")
                 val share = _currentShare.value ?: throw IllegalStateException("尚未进入共享目录")
-                if (entries.any { it.isDirectory }) {
-                    throw IllegalStateException("目录的复制/移动暂不支持，请逐项选择文件")
-                }
                 p.withShare(share) { ds ->
                     for (e in entries) {
-                        val dest = if (targetDir.isBlank()) e.name else "${targetDir.trimEnd('/')}/${e.name}"
-                        SmbWriteOps.copyFile(ds, e.path, dest)
+                        val dest = smbJoin(targetDir, e.name)
+                        if (e.isDirectory) {
+                            val srcRoot = e.path.trimEnd('/')
+                            if (dest == srcRoot || dest.startsWith("$srcRoot/")) {
+                                throw IllegalStateException("不能把目录复制到自身内部：${e.name}")
+                            }
+                            copyRemoteDir(ds, e.path, dest) { }
+                        } else {
+                            SmbWriteOps.copyFile(ds, e.path, dest)
+                        }
                         if (move) SmbWriteOps.delete(ds, e)
                     }
                 }
@@ -652,11 +694,19 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
             )
         }
 
-        // Local folders have no cheap size; walk them (bounded) so the total progress is honest.
+        // Directories arrive with size 0 in the listing. Walk them (bounded) so the progress
+        // bar has an honest total for both local and SMB sources.
         val tasks: List<PasteTaskItem> = spec.items.map { item ->
-            if (bothLocal && item.isDirectory && item.size <= 0L) {
-                item.copy(size = dirSize(File(item.path)))
-            } else item
+            if (!item.isDirectory) item
+            else if (src.local) item.copy(size = dirSize(File(item.path)))
+            else {
+                val bytes = try {
+                    p?.withShare(src.share) { ds -> SmbQueryOps.dirSize(ds, item.path) } ?: 0L
+                } catch (_: Exception) {
+                    0L
+                }
+                item.copy(size = bytes)
+            }
         }
         val totalItems = tasks.size
         val totalBytes = tasks.fold(0L) { acc, item -> acc + item.size.coerceAtLeast(0L) }
@@ -776,6 +826,15 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
         if (src.absolutePath == dest.absolutePath) {
             throw IllegalStateException("源和目标相同：${item.name}")
         }
+        // Copying a folder into one of its own descendants would make copyRecursively() walk
+        // the temp copy it is currently writing — an unbounded recursion.
+        if (src.isDirectory) {
+            val srcCanon = src.canonicalPath
+            val targetCanon = target.canonicalPath
+            if (targetCanon == srcCanon || targetCanon.startsWith(srcCanon + File.separator)) {
+                throw IllegalStateException("不能把目录复制到自身内部：${item.name}")
+            }
+        }
         // A same-volume CUT is still instantaneous, but never onto an existing entry: Java's
         // renameTo() behaviour there is platform-dependent.
         if (move && !dest.exists() && src.renameTo(dest)) {
@@ -827,7 +886,7 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** NAS -> NAS: server-side copy, then remove the source on a CUT. */
+    /** NAS -> NAS: recursive server-side copy; a CUT removes the source only after success. */
     private fun copyRemote(
         p: SmbConnectionPool,
         share: String,
@@ -837,27 +896,61 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
         overwrite: Boolean,
         onBytes: (Long) -> Unit
     ) {
-        val dest = if (targetSmbDir.isBlank()) item.name else "$targetSmbDir/${item.name}"
+        val dest = smbJoin(targetSmbDir, item.name)
+        if (item.isDirectory) {
+            val srcRoot = item.path.trimEnd('/')
+            if (dest == srcRoot || dest.startsWith("$srcRoot/")) {
+                throw IllegalStateException("不能把目录复制到自身内部：${item.name}")
+            }
+        }
         try {
             p.withShare(share) { ds ->
-                SmbWriteOps.copyFile(ds, item.path, dest, onBytes)
+                if (item.isDirectory) {
+                    copyRemoteDir(ds, item.path, dest, onBytes)
+                } else {
+                    SmbWriteOps.copyFile(ds, item.path, dest, onBytes)
+                }
                 if (move) {
-                    SmbWriteOps.delete(ds, SmbEntry(item.name, item.path, false, item.size, 0L))
+                    SmbWriteOps.delete(
+                        ds, SmbEntry(item.name, item.path, item.isDirectory, item.size, 0L)
+                    )
                 }
             }
         } catch (e: PasteCancelledException) {
-            // Only a brand-new destination can be cleaned up safely; an overwritten file was
-            // already replaced by FILE_OVERWRITE_IF and must not be removed a second time.
+            // Only a brand-new destination can be cleaned up safely; an overwritten entry was
+            // already modified in place and must not be removed a second time.
             if (!overwrite) {
                 try {
-                    p.withShare(share) { ds -> SmbWriteOps.removeFile(ds, targetSmbDir, item.name) }
+                    p.withShare(share) { ds ->
+                        if (item.isDirectory) SmbWriteOps.removeDir(ds, dest)
+                        else SmbWriteOps.removeFile(ds, targetSmbDir, item.name)
+                    }
                 } catch (_: Exception) {}
             }
             throw e
         }
     }
 
-    /** device -> NAS: stream the local file up, then remove the local original on a CUT. */
+    /** Recursive NAS -> NAS copy; an existing destination folder is merged, not deleted. */
+    private fun copyRemoteDir(
+        ds: DiskShare,
+        srcDir: String,
+        dstDir: String,
+        onBytes: (Long) -> Unit
+    ) {
+        SmbWriteOps.mkdirIfMissing(ds, dstDir)
+        onBytes(0L) // also a cancellation heartbeat for empty folders / zero-byte files
+        for (child in SmbQueryOps.list(ds, srcDir)) {
+            val childDst = smbJoin(dstDir, child.name)
+            if (child.isDirectory) copyRemoteDir(ds, child.path, childDst, onBytes)
+            else SmbWriteOps.copyFile(ds, child.path, childDst, onBytes)
+        }
+    }
+
+    private fun smbJoin(parent: String, name: String): String =
+        if (parent.isBlank()) name.trim('/') else "${parent.trimEnd('/')}/${name.trim('/')}"
+
+    /** device -> NAS: recursive upload; a CUT removes the local source only after success. */
     private fun uploadOne(
         p: SmbConnectionPool,
         share: String,
@@ -868,25 +961,46 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
         onBytes: (Long) -> Unit
     ) {
         val f = File(item.path)
-        if (!f.isFile) throw IllegalStateException("源文件不存在：${item.name}")
+        if (!f.exists()) throw IllegalStateException("源文件不存在：${item.name}")
+        val dest = smbJoin(targetSmbDir, item.name)
         try {
             p.withShare(share) { ds ->
-                SmbWriteOps.upload(ds, targetSmbDir, item.name, FileInputStream(f), onBytes)
+                if (f.isDirectory) uploadDir(ds, f, dest, onBytes)
+                else SmbWriteOps.upload(ds, targetSmbDir, item.name, FileInputStream(f), onBytes)
             }
         } catch (e: PasteCancelledException) {
             if (!overwrite) {
                 try {
-                    p.withShare(share) { ds -> SmbWriteOps.removeFile(ds, targetSmbDir, item.name) }
+                    p.withShare(share) { ds ->
+                        if (f.isDirectory) SmbWriteOps.removeDir(ds, dest)
+                        else SmbWriteOps.removeFile(ds, targetSmbDir, item.name)
+                    }
                 } catch (_: Exception) {}
             }
             throw e
         }
-        if (move && !f.delete() && f.exists()) {
-            throw IllegalStateException("本机源文件未能删除：${item.name}")
+        if (move) {
+            val gone = if (f.isDirectory) f.deleteRecursively() else f.delete()
+            if (!gone && f.exists()) {
+                throw IllegalStateException("本机源文件未能删除：${item.name}")
+            }
         }
     }
 
-    /** NAS -> device: download into a hidden temp file, then atomically replace the target. */
+    /** Recursive device -> NAS upload; hidden files are kept, recycle-bin stubs are skipped. */
+    private fun uploadDir(ds: DiskShare, srcDir: File, dstDir: String, onBytes: (Long) -> Unit) {
+        SmbWriteOps.mkdirIfMissing(ds, dstDir)
+        onBytes(0L)
+        val children = srcDir.listFiles()
+            ?.filter { !it.name.startsWith(SmbQueryOps.TRASH_PREFIX) }
+            ?: return
+        for (child in children) {
+            if (child.isDirectory) uploadDir(ds, child, smbJoin(dstDir, child.name), onBytes)
+            else SmbWriteOps.upload(ds, dstDir, child.name, FileInputStream(child), onBytes)
+        }
+    }
+
+    /** NAS -> device: recursive download; files land via a temp file before replacing the target. */
     private fun downloadOne(
         p: SmbConnectionPool,
         share: String,
@@ -896,47 +1010,130 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
         onBytes: (Long) -> Unit
     ) {
         val dest = File(target, item.name)
-        val tmp = File(target, ".naspart_${UUID.randomUUID()}")
-        try {
-            p.withShare(share) { ds ->
-                val remote = ds.openFile(
-                    toSmbPath(item.path),
-                    EnumSet.of(AccessMask.GENERIC_READ),
-                    EnumSet.of(FileAttributes.FILE_ATTRIBUTE_NORMAL),
-                    EnumSet.of(SMB2ShareAccess.FILE_SHARE_READ),
-                    SMB2CreateDisposition.FILE_OPEN,
-                    EnumSet.of(SMB2CreateOptions.FILE_NON_DIRECTORY_FILE)
-                )
-                try {
-                    tmp.outputStream().use { out ->
-                        val buf = ByteArray(READ_BUF)
-                        var offset = 0L
-                        while (true) {
-                            val n = remote.read(buf, offset)
-                            if (n <= 0) break
-                            out.write(buf, 0, n)
-                            offset += n
-                            onBytes(n.toLong())
-                        }
+        if (item.isDirectory) {
+            val existed = dest.exists()
+            try {
+                downloadDir(p, share, item.path, dest, onBytes)
+                if (move) {
+                    p.withShare(share) { ds ->
+                        SmbWriteOps.delete(
+                            ds, SmbEntry(item.name, item.path, true, item.size, 0L)
+                        )
                     }
-                } finally {
-                    try { remote.close() } catch (_: Exception) {}
                 }
+            } catch (e: PasteCancelledException) {
+                if (!existed) try { dest.deleteRecursively() } catch (_: Exception) {}
+                throw e
             }
-            if (dest.exists() && !dest.delete()) {
-                throw IllegalStateException("无法覆盖同名文件 ${item.name}")
-            }
-            if (!tmp.renameTo(dest)) {
-                tmp.copyTo(dest, overwrite = true)
-                tmp.delete()
-            }
+            return
+        }
+        try {
+            downloadFile(p, share, item.path, dest, item.size, onBytes)
             if (move) {
                 p.withShare(share) { ds ->
                     SmbWriteOps.delete(ds, SmbEntry(item.name, item.path, false, item.size, 0L))
                 }
             }
+        } catch (e: PasteCancelledException) {
+            // downloadFile() already removed its own temp file; an existing target is untouched.
+            throw e
+        }
+    }
+
+    /** Recursive NAS -> device download; an existing local folder is merged, not deleted. */
+    private fun downloadDir(
+        p: SmbConnectionPool,
+        share: String,
+        srcDir: String,
+        dstDir: File,
+        onBytes: (Long) -> Unit
+    ) {
+        dstDir.mkdirs()
+        onBytes(0L)
+        // Each listing is self-healing; a dead session is rebuilt by withShare.
+        val children = p.withShare(share) { ds -> SmbQueryOps.list(ds, srcDir) }
+        for (child in children) {
+            val childDest = File(dstDir, child.name)
+            if (child.isDirectory) downloadDir(p, share, child.path, childDest, onBytes)
+            else downloadFile(p, share, child.path, childDest, child.size, onBytes)
+        }
+    }
+
+    /**
+     * One file NAS -> device. Small files use a single self-healing session; large files use
+     * [ParallelDownloader] to overlap SMB round-trips across several pooled connections — the
+     * single biggest win on a high-latency Tailscale link. Both paths stage into a `.naspart`
+     * temp file and atomically replace the destination only on success.
+     */
+    private fun downloadFile(
+        p: SmbConnectionPool,
+        share: String,
+        remotePath: String,
+        dest: File,
+        knownSize: Long,
+        onBytes: (Long) -> Unit
+    ) {
+        val tmp = File(dest.parentFile, ".naspart_${UUID.randomUUID()}")
+        try {
+            val size = if (knownSize > 0) knownSize
+                else ParallelDownloader.remoteSize(p, share, remotePath, 0L)
+            if (size >= ParallelDownloader.MIN_PARALLEL_SIZE) {
+                val raf = RandomAccessFile(tmp, "rw")
+                try {
+                    val result = ParallelDownloader.download(
+                        p, share, remotePath, size, raf, 0L, CONCURRENCY,
+                        { false }, onBytes
+                    )
+                    if (result.cancelled) throw PasteCancelledException()
+                    result.error?.let { throw it }
+                    if (result.bytes < size) throw IllegalStateException("文件不完整：${dest.name}")
+                } finally {
+                    try { raf.close() } catch (_: Exception) {}
+                }
+            } else {
+                p.withShare(share) { ds -> downloadFileSerial(ds, remotePath, tmp, onBytes) }
+            }
+            if (dest.exists() && !dest.delete()) {
+                throw IllegalStateException("无法覆盖同名文件 ${dest.name}")
+            }
+            if (!tmp.renameTo(dest)) {
+                tmp.copyTo(dest, overwrite = true)
+                tmp.delete()
+            }
         } finally {
             try { if (tmp.exists()) tmp.delete() } catch (_: Exception) {}
+        }
+    }
+
+    /** Serial read for small files; a dead session is retired and the block retried by withShare. */
+    private fun downloadFileSerial(
+        ds: DiskShare,
+        remotePath: String,
+        tmp: File,
+        onBytes: (Long) -> Unit
+    ) {
+        val remote = ds.openFile(
+            toSmbPath(remotePath),
+            EnumSet.of(AccessMask.GENERIC_READ),
+            EnumSet.of(FileAttributes.FILE_ATTRIBUTE_NORMAL),
+            EnumSet.of(SMB2ShareAccess.FILE_SHARE_READ),
+            SMB2CreateDisposition.FILE_OPEN,
+            EnumSet.of(SMB2CreateOptions.FILE_NON_DIRECTORY_FILE)
+        )
+        try {
+            tmp.outputStream().use { out ->
+                val buf = ByteArray(READ_BUF)
+                var offset = 0L
+                while (true) {
+                    val n = remote.read(buf, offset)
+                    if (n <= 0) break
+                    out.write(buf, 0, n)
+                    offset += n
+                    onBytes(n.toLong())
+                }
+            }
+        } finally {
+            try { remote.close() } catch (_: Exception) {}
         }
     }
 
@@ -964,45 +1161,15 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
         var firstError: String? = null
         for (e in files) {
             val dest = File(targetDir, e.name)
-            val tmp = File(targetDir, ".naspart_${UUID.randomUUID()}")
             try {
-                p.withShare(share) { ds ->
-                    val remote = ds.openFile(
-                        toSmbPath(e.path),
-                        EnumSet.of(AccessMask.GENERIC_READ),
-                        EnumSet.of(FileAttributes.FILE_ATTRIBUTE_NORMAL),
-                        EnumSet.of(SMB2ShareAccess.FILE_SHARE_READ),
-                        SMB2CreateDisposition.FILE_OPEN,
-                        EnumSet.of(SMB2CreateOptions.FILE_NON_DIRECTORY_FILE)
-                    )
-                    try {
-                        tmp.outputStream().use { out ->
-                            val buf = ByteArray(READ_BUF)
-                            var offset = 0L
-                            while (true) {
-                                val n = remote.read(buf, offset)
-                                if (n <= 0) break
-                                out.write(buf, 0, n)
-                                offset += n
-                            }
-                        }
-                    } finally {
-                        try { remote.close() } catch (_: Exception) {}
-                    }
-                }
-                if (dest.exists() && !dest.delete()) {
-                    throw IllegalStateException("无法覆盖同名文件 ${e.name}")
-                }
-                if (!tmp.renameTo(dest)) {
-                    tmp.copyTo(dest, overwrite = true)
-                    tmp.delete()
-                }
+                // Reuse the unified single-file engine: parallel for large files, self-healing
+                // for small ones. No progress callback here (caller shows a Toast), so pass a no-op.
+                downloadFile(p, share, e.path, dest, e.size) { }
                 if (move) p.withShare(share) { ds -> SmbWriteOps.delete(ds, e) }
                 ok++
             } catch (ex: Exception) {
                 failed++
                 if (firstError == null) firstError = ex.message ?: ex.javaClass.simpleName
-                try { tmp.delete() } catch (_: Exception) {}
             }
         }
         CrossPasteResult(ok, failed, firstError)
@@ -1308,7 +1475,7 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
      */
     private fun withRecycleShare(item: RecycleItem, block: (DiskShare) -> Unit) {
         val p = pool
-        if (p != null) p.withShare(item.share, block) else runShare(item.share, block)
+        if (p != null) p.withShare(item.share, block = block) else runShare(item.share, block)
     }
 
     private fun unreachableCount(items: List<RecycleItem>): Int =

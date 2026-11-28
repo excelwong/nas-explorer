@@ -62,6 +62,29 @@ object SmbQueryOps {
             }
     }
 
+    /** Public listing used by the recursive copy engine (trash entries stay hidden). */
+    fun list(ds: DiskShare, path: String): List<SmbEntry> = entries(ds, path)
+
+    /** Bounded recursive byte count of a remote folder, for honest paste progress totals. */
+    fun dirSize(ds: DiskShare, path: String, limit: Int = 5000): Long {
+        var total = 0L
+        var files = 0
+        val stack = ArrayDeque<String>()
+        stack.add(path)
+        while (!stack.isEmpty() && files < limit) {
+            val dir = stack.removeLast()
+            for (e in entries(ds, dir)) {
+                if (e.isDirectory) {
+                    stack.add(e.path)
+                } else {
+                    total += e.size.coerceAtLeast(0L)
+                    if (++files >= limit) break
+                }
+            }
+        }
+        return total
+    }
+
     /** FS_FULL_SIZE_INFORMATION. Some servers reject it; in that case the UI just hides the bar. */
     fun diskSpace(ds: DiskShare): DiskSpace? = try {
         val s = ds.shareInformation

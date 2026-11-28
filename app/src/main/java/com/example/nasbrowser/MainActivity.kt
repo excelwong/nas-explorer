@@ -1,11 +1,15 @@
 package com.example.nasbrowser
 
+import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Color
+import android.os.Build
 import android.os.Bundle
 import android.text.InputType
 import android.view.View
 import android.widget.EditText
 import android.widget.ImageView
+import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
@@ -16,10 +20,10 @@ import androidx.lifecycle.ViewModelProvider
 import com.example.nasbrowser.databinding.ActivityMainBinding
 import com.example.nasbrowser.model.ConnectionParams
 import com.example.nasbrowser.util.Bookmark
+import com.example.nasbrowser.util.CredentialStore
 import com.example.nasbrowser.util.FileClipboard
 import com.example.nasbrowser.util.LanDevice
 import com.example.nasbrowser.util.LanStore
-import com.example.nasbrowser.util.PrefsStore
 import com.example.nasbrowser.util.SavedWindow
 import com.example.nasbrowser.util.WindowStore
 import com.example.nasbrowser.viewmodel.BrowserViewModel
@@ -50,6 +54,10 @@ class MainActivity : AppCompatActivity(), SelectionHost {
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
         vm = ViewModelProvider(this)[BrowserViewModel::class.java]
+
+        // The paste progress notification is the permanent way back to a hidden dialog.
+        requestNotificationPermissionIfNeeded()
+        handlePasteIntent(intent)
 
         binding.btnMenu.setOnClickListener { openDrawer() }
         binding.btnNewTab.setOnClickListener { showNewTabDialog() }
@@ -127,6 +135,30 @@ class MainActivity : AppCompatActivity(), SelectionHost {
             )
         }
         WindowStore.save(this, activeId, saved)
+    }
+
+    // ---- paste progress notification entry ----------------------------------------------
+
+    private fun requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 909)
+        }
+    }
+
+    /** Notification tap: singleTop delivers the Intent here instead of creating a new Activity. */
+    override fun onNewIntent(intent: Intent?) {
+        super.onNewIntent(intent)
+        handlePasteIntent(intent)
+    }
+
+    private fun handlePasteIntent(intent: Intent?) {
+        if (intent?.action == PasteQueue.ACTION_SHOW_PASTE) {
+            PasteQueue.reshow(this)
+            intent.action = null
+        }
     }
 
     override fun onPause() {
@@ -305,13 +337,18 @@ class MainActivity : AppCompatActivity(), SelectionHost {
             openTab(TabType.LAN)
             return
         }
-        val prefs = PrefsStore.load(this)
-        val savedPass = if (prefs.host == b.host) prefs.pass else ""
-        if (savedPass.isNotEmpty()) {
-            openSmbTab(ConnectionParams(b.host, dev.username, savedPass, dev.domain), b.share, targetPath)
-        } else {
-            showBookmarkPasswordDialog(dev, b, targetPath)
+        // Per-host credentials are only written after a successful connection, so this is a
+        // safe automatic login — unlike the old single global "current connection" password.
+        val saved = CredentialStore.find(this, b.host)
+        if (saved != null) {
+            vm.rememberCredentials = true
+            openSmbTab(
+                ConnectionParams(saved.host, saved.username, saved.password, saved.domain),
+                b.share, targetPath
+            )
+            return
         }
+        showBookmarkCredentialsDialog(dev, b, targetPath)
     }
 
     /**
@@ -338,24 +375,44 @@ class MainActivity : AppCompatActivity(), SelectionHost {
         }
     }
 
-    private fun showBookmarkPasswordDialog(dev: LanDevice, b: Bookmark, targetPath: String) {
-        val input = EditText(this).apply {
+    /**
+     * First-time login for a bookmarked LAN folder. Both account and password are editable (the
+     * saved LAN scan may be wrong); after a successful session the ViewModel stores them per host,
+     * so the next tap on this bookmark opens the folder without asking again.
+     */
+    private fun showBookmarkCredentialsDialog(dev: LanDevice?, b: Bookmark, targetPath: String) {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(56, 16, 56, 8)
+        }
+        val etUser = EditText(this).apply {
+            hint = getString(R.string.bookmark_user_hint)
+            setText(dev?.username.orEmpty())
+        }
+        val etPass = EditText(this).apply {
             hint = getString(R.string.pass_hint)
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
         }
+        val etDomain = EditText(this).apply {
+            hint = getString(R.string.bookmark_domain_hint)
+            setText(dev?.domain.orEmpty())
+        }
+        box.addView(etUser)
+        box.addView(etPass)
+        box.addView(etDomain)
         AlertDialog.Builder(this)
-            .setTitle(getString(R.string.lan_connect, dev.host))
-            .setView(input)
+            .setTitle(getString(R.string.bookmark_credentials_title, b.host))
+            .setView(box)
             .setPositiveButton(R.string.btn_connect) { _, _ ->
-                val pass = input.text.toString()
-                if (pass.isEmpty()) {
-                    Toast.makeText(this, R.string.lan_need_cred, Toast.LENGTH_SHORT).show()
+                val user = etUser.text.toString().trim()
+                val pass = etPass.text.toString()
+                val domain = etDomain.text.toString().trim()
+                if (user.isEmpty()) {
+                    Toast.makeText(this, R.string.bookmark_need_cred, Toast.LENGTH_SHORT).show()
                     return@setPositiveButton
                 }
-                openSmbTab(
-                    ConnectionParams(dev.host, dev.username, pass, dev.domain),
-                    b.share, targetPath
-                )
+                vm.rememberCredentials = true
+                openSmbTab(ConnectionParams(b.host, user, pass, domain), b.share, targetPath)
             }
             .setNegativeButton(R.string.cancel, null)
             .show()

@@ -585,20 +585,18 @@ class LocalFilesFragment : Fragment(), PageActions {
      */
     private fun pasteFromNas(clip: ClipboardState) {
         val src = clip.source
-        val dirs = src.items.count { it.isDirectory }
-        val files = src.items.filter { !it.isDirectory }
-        if (files.isEmpty()) {
-            Toast.makeText(requireContext(), R.string.clip_dir_only, Toast.LENGTH_SHORT).show()
+        val entries = src.items
+        if (entries.isEmpty()) {
+            Toast.makeText(requireContext(), R.string.clip_empty, Toast.LENGTH_SHORT).show()
             return
         }
         val spec = PasteSpec(
             move = clip.mode == ClipMode.CUT,
             fromLabel = "smb://${src.host}/${src.share}/${src.fromDir.trimEnd('/')}/",
             toLabel = "${current.absolutePath}/",
-            items = files.map { PasteTaskItem(it.name, it.path, it.size) },
+            items = entries.map { PasteTaskItem(it.name, it.path, it.size, it.isDirectory) },
             targetLocal = true,
-            targetDir = current,
-            skippedDirs = dirs
+            targetDir = current
         )
         launchPaste(nasVm, clip, spec) { load(current) }
     }

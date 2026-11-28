@@ -14,8 +14,8 @@ android {
         applicationId 'com.example.nasexplorer'
         minSdk 24
         targetSdk 35
-        versionCode 56
-        versionName '4.1.15'
+        versionCode 59
+        versionName '4.1.18'
     }
 
     signingConfigs {

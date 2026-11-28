@@ -69,8 +69,8 @@ class DownloadService : Service() {
     companion object {
         /** Number of files downloaded in parallel (multithreaded). */
         const val CONCURRENCY = 4
-        /** Application-side read buffer for SMB file transfers (1 MB -> big READs, fewer round-trips). */
-        private const val READ_BUF = 1024 * 1024
+        /** Application-side read buffer for SMB transfers. 4 MB matches smbj's negotiated buffer. */
+        private const val READ_BUF = 4 * 1024 * 1024
         private const val CHANNEL_ID = "nas_downloads"
         private const val NOTIF_ID = 1001
         /** Max consecutive transient-network blips before a transfer is given up as FAILED.
@@ -575,6 +575,7 @@ class DownloadService : Service() {
                 // Authoritative resume point: whatever is really on disk right now.
                 var offset = raf.length()
                 var ds: com.hierynomus.smbj.share.DiskShare? = null
+                var retireDs = false
                 try {
                     ds = p.acquireShare(share)
                     // The server's own end-of-file is the only trustworthy completion threshold.
@@ -664,10 +665,13 @@ class DownloadService : Service() {
                     if (isTransientNetwork(e)) {
                         if (++netRetries > MAX_NET_RETRIES) throw e
                         showNetRetry(item.id, netRetries)
+                        retireDs = true
                         try { raf.seek(offset) } catch (_: Exception) {}
-                        // Rebuild the SMB pool so the next acquireShare gets fresh sessions.
-                        val stale = poolRef.getAndSet(null)
-                        closeQuietly(stale)
+                        // Do NOT tear down the whole pool here. Other parallel downloads hold
+                        // shares from this same pool; closing it kills their in-flight READs and
+                        // triggers a "disk share has been closed" storm. ds?.let in finally below
+                        // retires only the share that actually failed; ensurePool() at the top of
+                        // the loop reuses the healthy pool (or rebuilds it if truly gone).
                         try { Thread.sleep(netBackoffMs(netRetries)) } catch (_: InterruptedException) {
                             if (cancel.get()) throw CancelledException()
                         }
@@ -681,10 +685,12 @@ class DownloadService : Service() {
                     }
                     continue@outer
                 } finally {
-                    // Another thread's network blip may have torn down (and closed) this pool
-                    // while we were using it. A throw from here would replace the real exception
-                    // with a pool-closed error and send the retry logic down the wrong branch.
-                    try { ds?.let { p.releaseShare(share, it) } } catch (_: Exception) {}
+                    // On a transport failure retire ONLY this share and let the pool replace it —
+                    // never close the whole pool (that caused the cross-thread "disk share has
+                    // been closed" storm). Swallow cleanup errors so they can't mask the real one.
+                    try {
+                        ds?.let { if (retireDs) p.retireShare(share, it) else p.releaseShare(share, it) }
+                    } catch (_: Exception) {}
                 }
             }
         } finally {
@@ -704,8 +710,18 @@ class DownloadService : Service() {
                 cur is TimeoutException -> return true
                 cur is SocketException -> return true
                 cur is UnknownHostException -> return true
-                cur is SMBRuntimeException -> return true
+                // SMBRuntimeException includes SMBApiException (real server errors like
+                // ACCESS_DENIED). Only treat the transport-related ones as transient: a dead
+                // session surfaces as "DiskShare has already been closed" / "... has been closed".
+                cur is SMBRuntimeException -> {
+                    val m = cur.message.orEmpty()
+                    if (cur !is com.hierynomus.mssmb2.SMBApiException ||
+                        m.contains("closed", true) ||
+                        SmbConnectionPool.isTransportFailure(cur)
+                    ) return true
+                }
                 cur is TransportException -> return true
+                cur is java.io.EOFException -> return true
                 cur is IOException -> {
                     val m = cur.message ?: ""
                     if (m.contains("Broken pipe", true) ||
@@ -714,7 +730,9 @@ class DownloadService : Service() {
                         m.contains("Connection aborted", true) ||
                         m.contains("Software caused connection abort", true) ||
                         m.contains("Read timed out", true) ||
-                        m.contains("Unexpected end of stream", true)) return true
+                        m.contains("Unexpected end of stream", true) ||
+                        m.contains("has already been closed", true) ||
+                        m.contains("has been closed", true)) return true
                 }
             }
             cur = cur.cause

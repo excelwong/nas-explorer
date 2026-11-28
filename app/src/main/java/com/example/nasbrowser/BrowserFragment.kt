@@ -663,20 +663,18 @@ class BrowserFragment : Fragment(), PageActions {
             Toast.makeText(requireContext(), R.string.clip_same_dir, Toast.LENGTH_SHORT).show()
             return
         }
-        val dirs = src.items.count { it.isDirectory }
-        val files = src.items.filter { !it.isDirectory }
-        if (files.isEmpty()) {
-            Toast.makeText(requireContext(), R.string.clip_dir_only, Toast.LENGTH_SHORT).show()
+        val entries = src.items
+        if (entries.isEmpty()) {
+            Toast.makeText(requireContext(), R.string.clip_empty, Toast.LENGTH_SHORT).show()
             return
         }
         val spec = PasteSpec(
             move = clip.mode == ClipMode.CUT,
             fromLabel = "smb://${src.host}/${src.share}/${src.fromDir.trimEnd('/')}/",
             toLabel = "smb://$hostNow/$share/$targetDir/",
-            items = files.map { PasteTaskItem(it.name, it.path, it.size) },
+            items = entries.map { PasteTaskItem(it.name, it.path, it.size, it.isDirectory) },
             targetLocal = false,
-            targetSmbDir = targetDir,
-            skippedDirs = dirs
+            targetSmbDir = targetDir
         )
         launchPaste(vm, clip, spec) { vm.reload() }
     }
@@ -687,9 +685,7 @@ class BrowserFragment : Fragment(), PageActions {
      */
     private fun pasteFromLocal(clip: ClipboardState) {
         val src = clip.source
-        val dirs = src.items.count { it.isDirectory }
-        val files = src.items.map { File(it.path) }
-            .filter { !it.isDirectory && it.isFile && it.exists() }
+        val files = src.items.map { File(it.path) }.filter { it.exists() }
         if (files.isEmpty()) {
             Toast.makeText(requireContext(), R.string.clip_source_missing, Toast.LENGTH_SHORT).show()
             return
@@ -703,8 +699,7 @@ class BrowserFragment : Fragment(), PageActions {
             toLabel = "smb://$host/$share/$targetDir/",
             items = files.map { localTaskItem(it) },
             targetLocal = false,
-            targetSmbDir = targetDir,
-            skippedDirs = dirs
+            targetSmbDir = targetDir
         )
         launchPaste(vm, clip, spec) { vm.reload() }
     }

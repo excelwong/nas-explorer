@@ -8,30 +8,19 @@ import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
 import androidx.fragment.app.Fragment
 import androidx.fragment.app.FragmentActivity
-import androidx.lifecycle.lifecycleScope
 import com.example.nasbrowser.databinding.DialogOverwriteBinding
 import com.example.nasbrowser.databinding.DialogPasteProgressBinding
 import com.example.nasbrowser.util.ClipboardState
 import com.example.nasbrowser.util.ConflictAnswer
 import com.example.nasbrowser.util.ConflictDecision
-import com.example.nasbrowser.util.FileClipboard
 import com.example.nasbrowser.util.PasteProgress
 import com.example.nasbrowser.util.PasteSpec
 import com.example.nasbrowser.util.PasteTaskItem
 import com.example.nasbrowser.viewmodel.BrowserViewModel
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.CancellableContinuation
 import kotlin.coroutines.resume
 import java.util.Locale
-
-/** Only one copy / move job may run at a time (the bottom bar stays tappable during a transfer). */
-object PasteBusy {
-    @Volatile
-    var active: Boolean = false
-}
 
 private fun humanSize(bytes: Long): String {
     val b = bytes.coerceAtLeast(0L)
@@ -88,6 +77,10 @@ class PasteProgressUi(
     @Volatile
     private var cancelRequested = false
 
+    /** Latest snapshot, kept so the dialog can be re-created from the notification after 隐藏. */
+    @Volatile
+    private var lastProgress = PasteProgress("", 0L, 0L, 0, spec.items.size, 0L, totalBytes)
+
     fun isCancelled(): Boolean = cancelRequested
 
     fun show() {
@@ -123,14 +116,33 @@ class PasteProgressUi(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.WRAP_CONTENT
         )
-        render(PasteProgress("", 0L, 0L, 0, spec.items.size, 0L, totalBytes))
+        render(lastProgress)
+    }
+
+    /**
+     * Re-create the dialog from the latest snapshot. Called when the user taps the ongoing
+     * notification after having tapped 隐藏; the transfer itself never stopped.
+     */
+    fun reshow(activityNow: FragmentActivity) {
+        if (finished || activityNow.isFinishing || activityNow.isDestroyed) return
+        handler.post {
+            if (finished || activity.isFinishing || activity.isDestroyed) return@post
+            hidden = false
+            try { dialog?.dismiss() } catch (_: Exception) {}
+            dialog = null
+            show()
+            Toast.makeText(activity, R.string.paste_reshown, Toast.LENGTH_SHORT).show()
+        }
     }
 
     /** Throttled to ~8 fps; the actual work keeps running on the IO dispatcher. */
     fun postProgress(p: PasteProgress) {
+        lastProgress = p
         val now = System.currentTimeMillis()
         if (now - lastPostMs < 120L && p.doneItems < p.totalItems) return
         lastPostMs = now
+        // The notification is the only way back to a hidden dialog, so it tracks every snapshot.
+        PasteQueue.reportProgress(spec, p)
         handler.post {
             if (!hidden && !finished && ::b.isInitialized) render(p)
         }
@@ -227,8 +239,9 @@ class PasteProgressUi(
 }
 
 /**
- * Start a Windows-style paste from either browser fragment. Runs on the Activity scope, so
- * switching tabs (or hiding the dialog) does not abort the transfer.
+ * Stage a Windows-style paste. Jobs now go through [PasteQueue]: a second paste while one is
+ * running is queued instead of rejected, and the ongoing notification can bring the progress
+ * dialog back after 隐藏. The job still runs on the Activity scope, so tab switches are safe.
  */
 fun Fragment.launchPaste(
     vm: BrowserViewModel,
@@ -237,55 +250,8 @@ fun Fragment.launchPaste(
     onFinished: () -> Unit
 ) {
     val act = activity ?: return
-    if (PasteBusy.active) {
-        Toast.makeText(act, R.string.paste_busy, Toast.LENGTH_SHORT).show()
-        return
-    }
-    PasteBusy.active = true
     val ui = PasteProgressUi(act, spec)
-    ui.show()
-    act.lifecycleScope.launch(Dispatchers.Main) {
-        try {
-            val summary = withContext(Dispatchers.IO) {
-                vm.runPasteTransfer(
-                    clip, spec,
-                    ask = { name -> ui.askConflict(name) },
-                    report = { ui.postProgress(it) },
-                    cancelled = { ui.isCancelled() }
-                )
-            }
-            ui.close()
-            if (!act.isFinishing && !act.isDestroyed) {
-                val msg = when {
-                    summary.cancelled -> act.getString(R.string.paste_cancelled, summary.ok)
-                    summary.failed > 0 -> act.getString(
-                        R.string.paste_partial,
-                        summary.ok, summary.skipped, summary.failed, summary.firstError.orEmpty()
-                    )
-                    else -> act.getString(R.string.paste_done, summary.ok, summary.skipped)
-                }
-                Toast.makeText(act, msg, Toast.LENGTH_LONG).show()
-                if (spec.skippedDirs > 0) {
-                    Toast.makeText(
-                        act,
-                        act.getString(R.string.clip_dir_skipped, spec.skippedDirs),
-                        Toast.LENGTH_LONG
-                    ).show()
-                }
-            }
-            // The paste job is over: drop the staged clipboard so MainActivity.updateChrome()
-            // rebuilds the normal ES toolbar instead of leaving 粘贴 / 新建 / 取消 on screen.
-            // This applies to COPY as well as CUT, and to success / skip / failure / 取消 alike.
-            if (isAdded) onFinished()
-        } finally {
-            ui.close()
-            FileClipboard.clear()
-            if (!act.isFinishing && !act.isDestroyed) {
-                (act as? SelectionHost)?.refreshChrome()
-            }
-            PasteBusy.active = false
-        }
-    }
+    PasteQueue.enqueue(this, act, vm, clip, spec, ui, onFinished)
 }
 
 /** Convenience for building the item list of a local clipboard. */

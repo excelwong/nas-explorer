@@ -12,6 +12,7 @@ import androidx.fragment.app.Fragment
 import com.example.nasbrowser.databinding.FragmentSimpleListBinding
 import com.example.nasbrowser.util.Bookmark
 import com.example.nasbrowser.util.BookmarkStore
+import com.example.nasbrowser.util.CredentialStore
 
 /** Saved folders/files: tap to jump, long-press for open / rename / remove. */
 class BookmarksFragment : Fragment() {
@@ -46,14 +47,16 @@ class BookmarksFragment : Fragment() {
     }
 
     private fun showActions(b: Bookmark) {
-        val opts = arrayOf(
+        val opts = mutableListOf(
             getString(R.string.bookmark_open),
             getString(R.string.bookmark_rename),
             getString(R.string.action_delete)
         )
+        val clearCred = !b.isLocal && b.host.isNotBlank()
+        if (clearCred) opts.add(getString(R.string.bookmark_clear_credentials))
         AlertDialog.Builder(requireContext())
             .setTitle(b.name)
-            .setItems(opts) { _, which ->
+            .setItems(opts.toTypedArray()) { _, which ->
                 when (which) {
                     0 -> (activity as? MainActivity)?.openBookmark(b)
                     1 -> showRenameDialog(b)
@@ -61,6 +64,12 @@ class BookmarksFragment : Fragment() {
                         BookmarkStore.remove(requireContext(), b)
                         refresh()
                         Toast.makeText(requireContext(), R.string.bookmark_deleted, Toast.LENGTH_SHORT).show()
+                    }
+                    3 -> if (clearCred) {
+                        CredentialStore.clear(requireContext(), b.host)
+                        Toast.makeText(
+                            requireContext(), R.string.bookmark_credentials_cleared, Toast.LENGTH_SHORT
+                        ).show()
                     }
                 }
             }

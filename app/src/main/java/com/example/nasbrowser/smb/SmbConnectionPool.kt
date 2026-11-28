@@ -13,9 +13,18 @@ import java.util.concurrent.TimeUnit
 /**
  * A pool of authenticated SMB (DiskShare) connections used for concurrent downloads.
  *
- * The pool is now share-aware: each distinct share gets its own bounded queue of [size]
+ * The pool is share-aware: each distinct share gets its own bounded queue of [size]
  * connections, so multiple files can be pulled in parallel (each on its own SMB session) and
  * the pool transparently serves whichever share a download belongs to.
+ *
+ * Tailscale resilience (v4.1.18): an idle SMB session over a VPN is frequently torn down by the
+ * tunnel without a clean FIN. Any later call on that dead [DiskShare] throws
+ * `SMBRuntimeException("DiskShare has already been closed")` (from smbj's Share.checkOpen).
+ * Two things make that recoverable:
+ *  1. [isTransportFailure] recognises that exact message (plus the usual broken-pipe family).
+ *  2. [withShare] retries the block several times with a small backoff, retiring ONLY the bad
+ *     share each time. It must never close the whole pool: with several parallel downloads,
+ *     killing one worker's share would break every other worker's in-flight READ.
  */
 class SmbConnectionPool(
     private val host: String,
@@ -25,6 +34,7 @@ class SmbConnectionPool(
     private val size: Int = 3
 ) {
     private val config: SmbConfig = SmbConfig.builder()
+        // SMB 3.1.1 first. Synology DSM supports it; older servers fall back through the list.
         .withDialects(
             SMB2Dialect.SMB_3_1_1,
             SMB2Dialect.SMB_3_0_2,
@@ -35,15 +45,15 @@ class SmbConnectionPool(
         .withMultiProtocolNegotiate(true)
         .withSigningRequired(false)
         .withEncryptData(false)
-        // Larger read/write buffers let smbj fetch up to several MB per SMB READ/WRITE, which
-        // drastically cuts round-trips (and therefore transfer time) over high-latency links.
+        .withDfsEnabled(false)
+        // Larger read/write buffers = fewer SMB READ/WRITE round-trips, which matters most on
+        // high-latency links (Tailscale). withNegotiatedBufferSize caps this at what the server
+        // actually advertises, so we never send a READ larger than the negotiated maxReadSize.
         .withReadBufferSize(4 * 1024 * 1024)
         .withWriteBufferSize(4 * 1024 * 1024)
-        // Per-request timeout. This used to be 3s to bound how long a cancel took to bite, but a
-        // NAS waking a spun-down disk (or a brief wifi stall) easily exceeds that, and every such
-        // timeout costs a failed request + backoff + re-read — i.e. it made transfers SLOWER.
-        // Cancellation no longer depends on it: the transfer is dropped from the list instantly and
-        // the worker stops via the per-chunk cancel flag plus a forced close of its file handle.
+        .withNegotiatedBufferSize()
+        // Per-request timeout. Short enough to fail a dead session quickly, long enough for a
+        // spun-down NAS disk to wake up. Cancellation does not depend on it.
         .withTimeout(20, TimeUnit.SECONDS)
         .build()
 
@@ -75,11 +85,19 @@ class SmbConnectionPool(
     }
 
     companion object {
-        /** True when the session itself is dead (NAS reboot, wifi sleep, server-side timeout). */
+        /**
+         * True when the error means the SMB session/share itself is unusable and must be rebuilt.
+         *
+         * smbj throws `SMBRuntimeException("<Class> has already been closed")` when a call is made
+         * on a share whose transport died (classic over Tailscale after the phone sleeps). BUT
+         * `SMBApiException` (permission denied, path not found, ...) also extends
+         * `SMBRuntimeException` — those are real server answers and must NOT be retried as network
+         * blips. So we match the closed/broken-pipe message explicitly rather than the type.
+         */
         fun isTransportFailure(e: Throwable): Boolean {
             var t: Throwable? = e
             var depth = 0
-            while (t != null && depth++ < 10) {
+            while (t != null && depth++ < 12) {
                 val cls = t.javaClass.name
                 val msg = t.message.orEmpty()
                 if (cls.contains("TransportException") ||
@@ -89,7 +107,13 @@ class SmbConnectionPool(
                     msg.contains("Connection reset", true) ||
                     msg.contains("Connection refused", true) ||
                     msg.contains("Socket closed", true) ||
-                    msg.contains("Stream closed", true)
+                    msg.contains("Stream closed", true) ||
+                    msg.contains("has already been closed", true) ||
+                    msg.contains("has been closed", true) ||
+                    msg.contains("session has been closed", true) ||
+                    msg.contains("not connected", true) ||
+                    msg.contains("Unexpected end of stream", true) ||
+                    msg.contains("Read timed out", true)
                 ) return true
                 t = t.cause
             }
@@ -99,33 +123,49 @@ class SmbConnectionPool(
 
     /**
      * Borrow a dedicated SMB share for [share] for the duration of [block]; safe for concurrent
-     * use. A pooled session can be silently killed by the network; on a transport failure we
-     * retire it, open a fresh session and retry the operation once. This is what turns the old
-     * "TransportException: Broken pipe" on delete into a successful write.
+     * use. A session can be silently killed by the tunnel; on a transport failure we retire ONLY
+     * that share, open a fresh one and retry, up to [attempts] times with a short backoff. We
+     * deliberately do NOT close other pooled shares: parallel downloads hold their own handles
+     * and closing them would cascade "has already been closed" into every worker.
      */
-    fun <T> withShare(share: String, block: (DiskShare) -> T): T {
-        val q = getQueue(share)
-        var ds = q.take()
-        try {
-            return try {
-                block(ds)
+    fun <T> withShare(share: String, attempts: Int = 4, block: (DiskShare) -> T): T {
+        var last: Exception? = null
+        repeat(attempts) { i ->
+            var ds: DiskShare? = null
+            var discard = false
+            try {
+                ds = acquireShare(share)
+                return block(ds)
             } catch (e: Exception) {
-                if (!isTransportFailure(e)) throw e
-                try { ds.close() } catch (_: Exception) {}
-                synchronized(allSharesLock) { allShares.remove(ds) }
-                ds = createShare(share)
-                synchronized(allSharesLock) { allShares.add(ds) }
-                block(ds)
+                if (!isTransportFailure(e) || i == attempts - 1) throw e
+                last = e
+                discard = true
+                try { Thread.sleep(minOf(250L * (i + 1), 2000L)) } catch (_: InterruptedException) {}
+            } finally {
+                ds?.let { d -> if (discard) retireShare(share, d) else releaseShare(share, d) }
             }
-        } finally {
-            q.put(ds)
         }
+        throw last ?: IllegalStateException("SMB 操作失败")
     }
 
-    /** Acquire a share without the auto-release scope; pair with [releaseShare] once done. Use this
-     *  when the caller's recovery logic needs to throw out of the borrow scope (e.g. network
-     *  errors that should rebuild the pool and retry). */
-    fun acquireShare(share: String): DiskShare = getQueue(share).take()
+    /**
+     * Borrow a share without the auto-release scope; pair with [releaseShare] once done. Use this
+     * when the caller's recovery logic needs to throw out of the borrow scope (e.g. network
+     * errors that should rebuild the pool and retry).
+     *
+     * If the queue is empty because several shares were retired while the tunnel was down, try to
+     * open a fresh session on demand rather than blocking forever on take(). */
+    fun acquireShare(share: String): DiskShare {
+        val q = getQueue(share)
+        return q.poll() ?: try {
+            createShare(share).also { synchronized(allSharesLock) { allShares.add(it) } }
+        } catch (e: Exception) {
+            // Tunnel still down. Back off slightly, then try the queue again; if still empty the
+            // caller's own retry loop will handle it. Never block indefinitely.
+            try { Thread.sleep(200L) } catch (_: InterruptedException) {}
+            q.poll() ?: throw e
+        }
+    }
 
     fun releaseShare(share: String, ds: DiskShare) {
         val q = synchronized(queuesLock) { queues[share] } ?: run {
@@ -135,6 +175,27 @@ class SmbConnectionPool(
         // If the pool was closed (queue cleared mid-flight), drop the share rather than re-queueing.
         if (!q.offer(ds)) {
             try { ds.close() } catch (_: Exception) {}
+        }
+    }
+
+    /**
+     * Permanently retire one dead share and replace it in the pool. Never close the client or
+     * other sessions: that is what caused the "disk share has been closed" storm when several
+     * files were being copied at once. A replacement is built lazily on the next take() to keep
+     * this call non-blocking (rebuilding a session may itself fail if the tunnel is still down).
+     */
+    fun retireShare(share: String, ds: DiskShare) {
+        synchronized(allSharesLock) { allShares.remove(ds) }
+        try { ds.close() } catch (_: Exception) {}
+        val q = synchronized(queuesLock) { queues[share] } ?: return
+        // take() already removed ds from q; fill the hole with a fresh share so the pool keeps
+        // its concurrency. If the network is still down, leave it short — a later acquireShare
+        // will block briefly, which is preferable to handing out another dead share.
+        try {
+            val fresh = createShare(share)
+            synchronized(allSharesLock) { allShares.add(fresh) }
+            q.offer(fresh)
+        } catch (_: Exception) {
         }
     }
 
