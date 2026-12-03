@@ -83,11 +83,18 @@ object RecycleStore {
 
     fun list(ctx: Context): List<RecycleItem> = synchronized(lock) { readLocked(ctx) }
 
-    fun add(ctx: Context, item: RecycleItem) {
+    fun add(ctx: Context, item: RecycleItem) = addAll(ctx, listOf(item))
+
+    /**
+     * Prepend a whole batch in ONE read-modify-write. A multi-select delete used to call add()
+     * per file, reparsing and rewriting a growing JSON blob N times while the UI was live.
+     */
+    fun addAll(ctx: Context, items: List<RecycleItem>) {
+        if (items.isEmpty()) return
         synchronized(lock) {
-            val items = readLocked(ctx)
-            items.add(0, item)
-            writeLocked(ctx, items)
+            val all = readLocked(ctx)
+            all.addAll(0, items)
+            writeLocked(ctx, all)
         }
     }
 

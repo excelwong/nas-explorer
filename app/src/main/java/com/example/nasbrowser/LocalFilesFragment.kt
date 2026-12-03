@@ -100,6 +100,14 @@ class LocalFilesFragment : Fragment(), PageActions {
 
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         super.onViewCreated(view, savedInstanceState)
+        // Keep the folder listing in sync when the user deletes a picture from the gallery.
+        parentFragmentManager.setFragmentResultListener(
+            ImageViewerFragment.REQUEST_GALLERY_CHANGED, viewLifecycleOwner
+        ) { _, result ->
+            if (result.getBoolean(ImageViewerFragment.KEY_DELETED, false) &&
+                result.getBoolean(ImageViewerFragment.KEY_LOCAL_SOURCE, false)
+            ) load(current)
+        }
         val ctx = requireContext()
         viewMode = UiPrefs.loadViewMode(ctx)
         sortMode = UiPrefs.loadSortMode(ctx)
@@ -288,19 +296,24 @@ class LocalFilesFragment : Fragment(), PageActions {
     private fun loadThumb(e: SmbEntry, target: ImageView) {
         val key = "${e.path}|${e.lastModified}|${e.size}"
         target.tag = key
-        ThumbnailLoader.get(key)?.let {
+        ThumbnailLoader.peek(key)?.let {
             target.scaleType = ImageView.ScaleType.CENTER_CROP
             target.setImageBitmap(it)
             return
         }
         viewLifecycleOwner.lifecycleScope.launch(kotlinx.coroutines.Dispatchers.IO) {
-            val bmp = ThumbnailLoader.decodeFile(e.path, 320)
-            if (bmp != null) ThumbnailLoader.put(key, bmp)
-            withContext(kotlinx.coroutines.Dispatchers.Main) {
-                if (target.tag == key && bmp != null && _binding != null) {
-                    target.scaleType = ImageView.ScaleType.CENTER_CROP
-                    target.setImageBitmap(bmp)
+            try {
+                val bmp = ThumbnailLoader.get(key) ?: ThumbnailLoader.decodeMedia(e.path, 320)
+                if (bmp == null) return@launch
+                ThumbnailLoader.put(key, bmp)
+                withContext(kotlinx.coroutines.Dispatchers.Main) {
+                    if (target.tag == key && isAdded && _binding != null) {
+                        target.scaleType = ImageView.ScaleType.CENTER_CROP
+                        target.setImageBitmap(bmp)
+                    }
                 }
+            } catch (_: Exception) {
+            } catch (_: OutOfMemoryError) {
             }
         }
     }

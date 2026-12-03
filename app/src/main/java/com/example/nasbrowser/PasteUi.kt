@@ -93,9 +93,9 @@ class PasteProgressUi(
             else -> "${spec.items[0].name}，${spec.items[1].name} 等 ${spec.items.size} 项"
         }
         b.tvNames.text = activity.getString(R.string.paste_names, names)
-        b.tvTotal.text = activity.getString(
-            R.string.paste_total, spec.items.size, humanSize(totalBytes)
-        )
+        // The engine walks directories before the first byte is copied and publishes the real
+        // recursive file count in its first snapshot; render() replaces this placeholder then.
+        b.tvTotal.text = activity.getString(R.string.paste_total_pending)
         b.tvFrom.text = activity.getString(R.string.paste_from, spec.fromLabel)
         b.tvTo.text = activity.getString(R.string.paste_to, spec.toLabel)
         b.btnCancel.setOnClickListener {
@@ -135,14 +135,16 @@ class PasteProgressUi(
         }
     }
 
-    /** Throttled to ~8 fps; the actual work keeps running on the IO dispatcher. */
+    /** Dialog redraw is throttled; the notification mirrors every snapshot before that. */
     fun postProgress(p: PasteProgress) {
         lastProgress = p
+        // After 隐藏 the notification is the only live view of the job. Never let the dialog's
+        // redraw throttle suppress its update — that used to leave the shade stuck at an old
+        // percentage while the transfer kept running.
+        PasteQueue.reportProgress(spec, p)
         val now = System.currentTimeMillis()
         if (now - lastPostMs < 120L && p.doneItems < p.totalItems) return
         lastPostMs = now
-        // The notification is the only way back to a hidden dialog, so it tracks every snapshot.
-        PasteQueue.reportProgress(spec, p)
         handler.post {
             if (!hidden && !finished && ::b.isInitialized) render(p)
         }
@@ -156,11 +158,12 @@ class PasteProgressUi(
         b.tvCurrentPct.text = "$currentPct%"
         b.pbCurrent.progress = currentPct
 
-        val overallPct = when {
-            p.totalBytes > 0L -> ((p.doneBytes * 100L) / p.totalBytes).toInt().coerceIn(0, 100)
-            p.totalItems > 0 -> (p.doneItems * 100) / p.totalItems
-            else -> 0
-        }
+        // "项" now means real files (including files nested in copied directories), not just
+        // the top-level clipboard entries. Keep the header in step with the progress counter.
+        b.tvTotal.text = activity.getString(
+            R.string.paste_total, p.totalItems, humanSize(p.totalBytes)
+        )
+        val overallPct = PasteQueue.overallPercent(p)
         b.tvOverall.text = activity.getString(R.string.paste_overall, p.doneItems, p.totalItems)
         b.tvOverallPct.text = "$overallPct%"
         b.pbOverall.progress = overallPct

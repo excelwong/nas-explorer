@@ -3,6 +3,7 @@ package com.example.nasbrowser
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.graphics.Typeface
 import android.os.Build
 import android.os.Bundle
 import android.text.InputType
@@ -25,6 +26,7 @@ import com.example.nasbrowser.util.FileClipboard
 import com.example.nasbrowser.util.LanDevice
 import com.example.nasbrowser.util.LanStore
 import com.example.nasbrowser.util.SavedWindow
+import com.example.nasbrowser.util.ThumbnailLoader
 import com.example.nasbrowser.util.WindowStore
 import com.example.nasbrowser.viewmodel.BrowserViewModel
 import java.util.UUID
@@ -54,6 +56,7 @@ class MainActivity : AppCompatActivity(), SelectionHost {
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
         vm = ViewModelProvider(this)[BrowserViewModel::class.java]
+        ThumbnailLoader.init(this)
 
         // The paste progress notification is the permanent way back to a hidden dialog.
         requestNotificationPermissionIfNeeded()
@@ -238,9 +241,11 @@ class MainActivity : AppCompatActivity(), SelectionHost {
             val icon: ImageView = v.findViewById(R.id.imgTabIcon)
             val title: TextView = v.findViewById(R.id.tvTabTitle)
             val close: ImageView = v.findViewById(R.id.btnTabClose)
+            val active = t.id == activeId
             root.setBackgroundResource(
-                if (t.id == activeId) R.drawable.bg_tab_active else R.drawable.bg_tab
+                if (active) R.drawable.bg_tab_active else R.drawable.bg_tab
             )
+            title.setTypeface(null, if (active) Typeface.BOLD else Typeface.NORMAL)
             title.text = t.title
             val iconRes = tabIcon(t.type)
             if (iconRes == null) {
@@ -466,7 +471,8 @@ class MainActivity : AppCompatActivity(), SelectionHost {
         }
         // ES clipboard mode: after 复制 / 剪切 the bottom bar shows exactly three evenly spaced
         // slots — 粘贴 / 新建 / 取消 — and every other action stays hidden until the clipboard
-        // is emptied. A paste job (or 取消) always empties it, so the normal toolbar returns.
+        // is emptied. Starting a paste (or 取消) empties it at once, so hiding the progress dialog
+        // leaves the normal toolbar available for further browsing.
         if (FileClipboard.hasContent()) {
             addToolbarItem(getString(R.string.sel_paste), R.drawable.ic_sel_paste) {
                 pasteFromClipboard()

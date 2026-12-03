@@ -91,6 +91,21 @@
                 android:textSize="16sp"
                 android:contentDescription="@string/gallery_next" />
 
+            <TextView
+                android:id="@+id/btnDelete"
+                android:layout_width="wrap_content"
+                android:layout_height="match_parent"
+                android:minWidth="76dp"
+                android:gravity="center"
+                android:paddingStart="6dp"
+                android:paddingEnd="6dp"
+                android:clickable="true"
+                android:background="?attr/selectableItemBackground"
+                android:text="@string/gallery_delete"
+                android:textColor="#FFFFFF"
+                android:textSize="15sp"
+                android:contentDescription="@string/gallery_delete" />
+
         </LinearLayout>
     </LinearLayout>
 

@@ -56,9 +56,24 @@ object PasteQueue {
     private var appCtx: Context? = null
     private var nm: NotificationManager? = null
 
+    /** Last snapshot actually written to the shade; guarded by [lock]. */
+    private var lastNotified: PasteProgress? = null
+    private var lastNotifyMs = 0L
+
     // -----------------------------------------------------------------------------------------
     // Public API
     // -----------------------------------------------------------------------------------------
+
+    /**
+     * Single source of truth for the overall percentage. The dialog and the notification must
+     * use the same formula — file count first, bytes only as a fallback — otherwise hiding the
+     * dialog appears to change the reported progress.
+     */
+    fun overallPercent(p: PasteProgress): Int = when {
+        p.totalItems > 0 -> (p.doneItems * 100) / p.totalItems
+        p.totalBytes > 0L -> ((p.doneBytes * 100L) / p.totalBytes).toInt()
+        else -> 0
+    }.coerceIn(0, 100)
 
     fun hasActive(): Boolean = synchronized(lock) { current != null || !pending.isEmpty() }
 
@@ -103,14 +118,28 @@ object PasteQueue {
         }
     }
 
-    /** Called by the IO thread on every (throttled) progress snapshot. */
+    /**
+     * Called by the IO thread on EVERY progress snapshot, including while the dialog is hidden.
+     * Only the shade update itself is lightly throttled; a completed file or a changed name
+     * always gets through immediately.
+     */
     fun reportProgress(spec: PasteSpec, p: PasteProgress) {
         val ctx = appCtx ?: return
-        val pct = when {
-            p.totalBytes > 0L -> ((p.doneBytes * 100L) / p.totalBytes).toInt()
-            p.totalItems > 0 -> (p.doneItems * 100) / p.totalItems
-            else -> 0
-        }.coerceIn(0, 100)
+        val now = System.currentTimeMillis()
+        val shouldPost = synchronized(lock) {
+            val prev = lastNotified
+            val changed = prev == null || prev.doneItems != p.doneItems ||
+                prev.totalItems != p.totalItems || prev.currentName != p.currentName
+            if (changed || now - lastNotifyMs >= 150L) {
+                lastNotified = p
+                lastNotifyMs = now
+                true
+            } else {
+                false
+            }
+        }
+        if (!shouldPost) return
+        val pct = overallPercent(p)
         val text = ctx.getString(
             R.string.paste_notif_text, p.currentName, pct, p.doneItems, p.totalItems
         )
@@ -140,6 +169,19 @@ object PasteQueue {
         if (job.act.isFinishing || job.act.isDestroyed) {
             advance()
             return
+        }
+        // Windows/ES semantics: the moment a paste actually starts, the staged clipboard is
+        // consumed. The job already owns its own snapshot, so clearing the shared clipboard now
+        // cannot lose any work. More importantly it restores the normal bottom toolbar
+        // (新建 / 搜索 / 刷新 / 视图 / 更多) immediately — tapping 隐藏 on the progress dialog
+        // then leaves a fully usable file manager instead of the three-button clipboard bar.
+        if (FileClipboard.get() === job.clip) FileClipboard.clear()
+        (job.act as? SelectionHost)?.refreshChrome()
+        // A new job starts at 0%; its first snapshot must not be swallowed by the previous
+        // job's throttle window.
+        synchronized(lock) {
+            lastNotified = null
+            lastNotifyMs = 0L
         }
         job.ui.show()
         postNotification(
@@ -182,7 +224,10 @@ object PasteQueue {
                 }
             } finally {
                 job.ui.close()
-                FileClipboard.clear()
+                // Only consume a clipboard that is still this job's own snapshot. A user may
+                // stage a *new* copy while a long transfer runs; that one must survive so it
+                // can be pasted later instead of being wiped by the previous job's completion.
+                if (FileClipboard.get() === job.clip) FileClipboard.clear()
                 if (!job.act.isFinishing && !job.act.isDestroyed) {
                     (job.act as? SelectionHost)?.refreshChrome()
                 }
@@ -255,6 +300,10 @@ object PasteQueue {
     }
 
     private fun clearNotification() {
+        synchronized(lock) {
+            lastNotified = null
+            lastNotifyMs = 0L
+        }
         try { nm?.cancel(NOTIF_ID) } catch (_: Exception) {}
     }
 }

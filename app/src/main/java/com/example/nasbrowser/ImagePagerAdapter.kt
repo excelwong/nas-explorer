@@ -30,7 +30,7 @@ import java.io.File
  * the same folder.
  */
 class ImagePagerAdapter(
-    private val items: List<SmbEntry>,
+    private val items: MutableList<SmbEntry>,
     private val resolve: suspend (SmbEntry) -> File?,
     private val scope: LifecycleCoroutineScope,
     private val onSingleTap: () -> Unit
@@ -39,6 +39,14 @@ class ImagePagerAdapter(
     inner class VH(val b: ItemImagePageBinding) : RecyclerView.ViewHolder(b.root)
 
     override fun getItemCount(): Int = items.size
+
+    /** Drop one page after the file was deleted; the caller keeps its own list in sync. */
+    fun removeAt(position: Int) {
+        if (position in 0..items.lastIndex) {
+            items.removeAt(position)
+            notifyItemRemoved(position)
+        }
+    }
 
     override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): VH {
         val b = ItemImagePageBinding.inflate(LayoutInflater.from(parent.context), parent, false)

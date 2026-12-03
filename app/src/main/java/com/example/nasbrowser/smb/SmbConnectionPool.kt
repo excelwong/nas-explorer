@@ -149,6 +149,38 @@ class SmbConnectionPool(
     }
 
     /**
+     * Run [block] on a BRAND-NEW SMB session, closed immediately afterwards.
+     *
+     * Rename / soft-delete is rare but stateful: after one rename the pooled share can carry a
+     * stale handle, or the tunnel can silently drop the session. Reusing that share made a
+     * multi-file delete succeed for the first entry and fail for every following one on
+     * Tailscale. A fresh session per entry costs one handshake but removes all shared state.
+     * Unlike [withShare], this retries on ANY exception — including server errors that are not
+     * in the transport-failure list — because the goal here is to finish the whole batch.
+     */
+    fun <T> withFreshShare(share: String, attempts: Int = 3, block: (DiskShare) -> T): T {
+        var last: Exception? = null
+        for (i in 0 until attempts) {
+            var ds: DiskShare? = null
+            var retry = false
+            try {
+                ds = createShare(share)
+                return block(ds)
+            } catch (e: Exception) {
+                last = e
+                retry = i < attempts - 1
+                if (retry) {
+                    try { Thread.sleep(250L * (i + 1)) } catch (_: InterruptedException) {}
+                }
+            } finally {
+                ds?.let { d -> try { d.close() } catch (_: Exception) {} }
+            }
+            if (!retry) break
+        }
+        throw last ?: IllegalStateException("SMB 操作失败")
+    }
+
+    /**
      * Borrow a share without the auto-release scope; pair with [releaseShare] once done. Use this
      * when the caller's recovery logic needs to throw out of the borrow scope (e.g. network
      * errors that should rebuild the pool and retry).

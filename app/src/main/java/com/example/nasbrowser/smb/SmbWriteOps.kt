@@ -10,6 +10,7 @@ import com.hierynomus.smbj.share.DiskEntry
 import com.hierynomus.smbj.share.DiskShare
 import java.io.InputStream
 import java.util.EnumSet
+import java.util.UUID
 
 /**
  * Write-side SMB operations on an already-connected [DiskShare] (SMB 2.0.2 - 3.1.1).
@@ -221,7 +222,10 @@ object SmbWriteOps {
     fun moveToTrash(ds: DiskShare, entry: SmbEntry): Pair<String, String> {
         val parent = entry.path.substringBeforeLast('/', "")
         val base = if (entry.name.length > 180) entry.name.take(180) else entry.name
-        val hiddenName = "${SmbQueryOps.TRASH_PREFIX}${System.currentTimeMillis()}_$base"
+        // UUID suffix keeps two rapid deletes of the same name in the same folder from
+        // colliding on a millisecond timestamp.
+        val hiddenName =
+            "${SmbQueryOps.TRASH_PREFIX}${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(8)}_$base"
         val hiddenPath = if (parent.isBlank()) hiddenName else "$parent/$hiddenName"
         // Full path relative to the share root, otherwise the hidden file lands at the root
         // while the recycle-bin record points at the original folder.

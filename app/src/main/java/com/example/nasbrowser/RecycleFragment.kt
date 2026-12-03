@@ -167,25 +167,37 @@ class RecycleFragment : Fragment(), PageActions {
     /** Local bin entries decode from the full file; remote ones use the SMB3 session. */
     private fun loadThumb(e: SmbEntry, target: ImageView) {
         val item = itemFor(e) ?: return
+        // Remote videos keep the generic icon; a frame grab would need a full SMB download.
+        if (ThumbnailLoader.isVideo(e.name) &&
+            (item.host.isNotBlank() || item.share.isNotBlank())
+        ) return
         val key = "recycle|${item.id}"
         target.tag = key
-        ThumbnailLoader.get(key)?.let {
+        ThumbnailLoader.peek(key)?.let {
             target.scaleType = ImageView.ScaleType.CENTER_CROP
             target.setImageBitmap(it)
             return
         }
         viewLifecycleOwner.lifecycleScope.launch(Dispatchers.IO) {
-            val bmp = if (item.host.isBlank() && item.share.isBlank()) {
-                ThumbnailLoader.decodeFile(item.trashPath, 320)
-            } else {
-                vm.readRecycleHead(item, 12 * 1024 * 1024)?.let { ThumbnailLoader.decode(it, 320) }
-            }
-            if (bmp != null) ThumbnailLoader.put(key, bmp)
-            withContext(Dispatchers.Main) {
-                if (target.tag == key && bmp != null && _binding != null) {
-                    target.scaleType = ImageView.ScaleType.CENTER_CROP
-                    target.setImageBitmap(bmp)
+            try {
+                val bmp = ThumbnailLoader.get(key) ?: ThumbnailLoader.withSlot(key) {
+                    if (item.host.isBlank() && item.share.isBlank()) {
+                        ThumbnailLoader.decodeMedia(item.trashPath, 320)
+                    } else {
+                        vm.readRecycleHead(item, 2 * 1024 * 1024)?.let {
+                            ThumbnailLoader.decode(it, 320)
+                        }
+                    }
+                } ?: return@launch
+                ThumbnailLoader.put(key, bmp)
+                withContext(Dispatchers.Main) {
+                    if (target.tag == key && isAdded && _binding != null) {
+                        target.scaleType = ImageView.ScaleType.CENTER_CROP
+                        target.setImageBitmap(bmp)
+                    }
                 }
+            } catch (_: Exception) {
+            } catch (_: OutOfMemoryError) {
             }
         }
     }

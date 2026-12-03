@@ -38,7 +38,9 @@ class FileAdapter(
     private val onLongPress: (SmbEntry) -> Unit,
     private val onOpen: (SmbEntry) -> Unit,
     private val loadThumb: (SmbEntry, ImageView) -> Unit,
-    private val cutKeys: () -> Set<String> = { emptySet() }
+    private val cutKeys: () -> Set<String> = { emptySet() },
+    /** NAS shares opt out: a video tile must never trigger a full-file download. */
+    private val videoThumbnails: Boolean = true
 ) : ListAdapter<SmbEntry, FileAdapter.VH>(DIFF) {
 
     private val selected = mutableSetOf<String>()
@@ -158,7 +160,10 @@ class FileAdapter(
             if (viewMode.isGrid) {
                 imgIcon.scaleType = ImageView.ScaleType.CENTER_INSIDE
             }
-            if (showThumbnails && !e.isDirectory && ThumbnailLoader.isImage(e.name)) {
+            if (showThumbnails && !e.isDirectory &&
+                (ThumbnailLoader.isImage(e.name) ||
+                    (videoThumbnails && ThumbnailLoader.isVideo(e.name)))
+            ) {
                 imgIcon.scaleType = ImageView.ScaleType.CENTER_CROP
                 loadThumb(e, imgIcon)
             }

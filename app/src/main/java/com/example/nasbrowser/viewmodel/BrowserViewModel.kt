@@ -1,6 +1,7 @@
 package com.example.nasbrowser.viewmodel
 
 import android.app.Application
+import android.graphics.Bitmap
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -35,6 +36,7 @@ import com.example.nasbrowser.util.PasteSummary
 import com.example.nasbrowser.util.PasteTaskItem
 import com.example.nasbrowser.util.RecycleItem
 import com.example.nasbrowser.util.RecycleStore
+import com.example.nasbrowser.util.ThumbnailLoader
 import com.example.nasbrowser.util.TransferRepository
 import com.example.nasbrowser.util.UiPrefs
 import com.example.nasbrowser.util.ZipUtils
@@ -54,6 +56,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileInputStream
@@ -61,6 +65,7 @@ import java.io.RandomAccessFile
 import java.util.EnumSet
 import java.util.LinkedHashMap
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
 /** Result of preparing a media file locally so it can be opened by an external app. */
 data class OpenResult(val file: File, val mime: String)
@@ -209,6 +214,9 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
 
     private var manager: SmbClientManager? = null
     private var pool: SmbConnectionPool? = null
+
+    /** One file is downloaded once even when a thumbnail and a prefetch ask for it together. */
+    private val fetchLocks = ConcurrentHashMap<String, Mutex>()
 
     /** Serializes every use of the single browsing session (list / query / write). */
     private val shareLock = Any()
@@ -502,7 +510,7 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Go up one level; at a share's root, return to the server's share list. */
     fun browseUp() {
-        val share = _currentShare.value ?: return
+        if (_currentShare.value == null) return
         val cur = _currentPath.value
         if (cur.isEmpty()) loadRoot() else enterFolder(cur.substringBeforeLast('/', ""))
     }
@@ -575,54 +583,71 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
     /**
      * Batch soft-delete, one entry at a time. A single dead session used to abort the whole
      * batch: files already renamed on the server never got recycle-bin records and the list was
-     * never refreshed. Now each entry gets at most one reconnect-and-retry, successes are always
-     * recorded, and the folder is re-listed even when some entries fail.
+     * never refreshed. Each entry now gets its own fresh SMB session with independent retries;
+     * successes are always recorded and the folder is re-listed even when some entries fail.
      */
     fun deleteEntries(entries: List<SmbEntry>, done: (Throwable?) -> Unit) {
         val host = _connection.value?.host ?: ""
         val share = _currentShare.value ?: ""
         viewModelScope.launch(Dispatchers.IO) {
-            var okCount = 0
+            val records = ArrayList<RecycleItem>(entries.size)
             var lastError: Throwable? = null
-            for (e in entries) {
-                var hiddenPath: String? = null
-                var attempt = 0
-                while (attempt < 2 && hiddenPath == null) {
-                    attempt++
-                    try {
+            var firstFailure: String? = null
+            try {
+                for (e in entries) {
+                    // Never close the whole pool here: that broke concurrent thumbnails and
+                    // listings. Each entry gets its own short-lived session instead.
+                    val hp = try {
                         val p = pool ?: throw IllegalStateException("尚未连接")
-                        val (_, hp) = p.withShare(share) { ds -> SmbWriteOps.moveToTrash(ds, e) }
-                        hiddenPath = hp
+                        // A dedicated session per entry with its own retry: a pooled share that
+                        // has just performed a rename can be unusable for the next file, and
+                        // Tailscale can drop it without a clean FIN. withFreshShare handles
+                        // both and retries even on errors not classified as transport blips.
+                        p.withFreshShare(share) { ds -> SmbWriteOps.moveToTrash(ds, e) }.second
                     } catch (ex: Exception) {
                         lastError = ex
-                        if (attempt == 1 &&
-                            SmbConnectionPool.isTransportFailure(ex) && reconnect()
-                        ) continue
-                        break
+                        if (firstFailure == null) {
+                            firstFailure = "${e.name}: ${ex.message ?: ex.javaClass.simpleName}"
+                        }
+                        continue
+                    }
+                    records.add(
+                        RecycleItem(
+                            id = UUID.randomUUID().toString(),
+                            host = host,
+                            share = share,
+                            path = e.path,
+                            trashPath = hp,
+                            name = e.name,
+                            isDirectory = e.isDirectory,
+                            size = e.size,
+                            deletedAt = System.currentTimeMillis()
+                        )
+                    )
+                }
+                // One atomic write for the whole batch instead of N JSON serialisations.
+                if (records.isNotEmpty()) {
+                    try {
+                        RecycleStore.addAll(getApplication(), records)
+                    } catch (ex: Exception) {
+                        lastError = ex
                     }
                 }
-                val hp = hiddenPath ?: continue
-                RecycleStore.add(
-                    getApplication(),
-                    RecycleItem(
-                        id = UUID.randomUUID().toString(),
-                        host = host,
-                        share = share,
-                        path = e.path,
-                        trashPath = hp,
-                        name = e.name,
-                        isDirectory = e.isDirectory,
-                        size = e.size,
-                        deletedAt = System.currentTimeMillis()
-                    )
+                try { refreshRecycle() } catch (_: Exception) {}
+            } catch (ex: Exception) {
+                lastError = ex
+            } finally {
+                val err = if (records.size == entries.size && lastError == null) null
+                else IllegalStateException(
+                    "已删除 ${records.size}/${entries.size} 项：${firstFailure ?: (lastError?.message ?: "连接中断")}"
                 )
-                okCount++
+                withContext(Dispatchers.Main) {
+                    // The fragment may have been swapped by a tab change during a slow batch.
+                    try { clearSelection() } catch (_: Exception) {}
+                    try { done(err) } catch (_: Exception) {}
+                    try { reload() } catch (_: Exception) {}
+                }
             }
-            refreshRecycle()
-            val err = if (okCount == entries.size) null else IllegalStateException(
-                "已删除 $okCount/${entries.size} 项：${lastError?.message ?: "连接中断"}"
-            )
-            withContext(Dispatchers.Main) { clearSelection(); done(err); reload() }
         }
     }
 
@@ -640,7 +665,7 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
                             if (dest == srcRoot || dest.startsWith("$srcRoot/")) {
                                 throw IllegalStateException("不能把目录复制到自身内部：${e.name}")
                             }
-                            copyRemoteDir(ds, e.path, dest) { }
+                            copyRemoteDir(ds, e.path, dest, onBytes = {}, onFileDone = {})
                         } else {
                             SmbWriteOps.copyFile(ds, e.path, dest)
                         }
@@ -695,21 +720,31 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
         }
 
         // Directories arrive with size 0 in the listing. Walk them (bounded) so the progress
-        // bar has an honest total for both local and SMB sources.
-        val tasks: List<PasteTaskItem> = spec.items.map { item ->
-            if (!item.isDirectory) item
-            else if (src.local) item.copy(size = dirSize(File(item.path)))
-            else {
-                val bytes = try {
-                    p?.withShare(src.share) { ds -> SmbQueryOps.dirSize(ds, item.path) } ?: 0L
+        // bar has an honest total: every file inside a copied directory counts as one item,
+        // plus the top-level directory itself. A single pass fills both bytes and file count,
+        // so the dialog and the notification always report the same denominator.
+        data class Prepared(val item: PasteTaskItem, val files: Int)
+        val prepared: List<Prepared> = spec.items.map { item ->
+            if (!item.isDirectory) {
+                Prepared(item, 1)
+            } else if (src.local) {
+                val (bytes, count) = dirStats(File(item.path))
+                Prepared(item.copy(size = bytes), count + 1)
+            } else {
+                val (bytes, count) = try {
+                    p?.withShare(src.share) { ds -> SmbQueryOps.dirStats(ds, item.path) }
+                        ?: (0L to 0)
                 } catch (_: Exception) {
-                    0L
+                    0L to 0
                 }
-                item.copy(size = bytes)
+                Prepared(item.copy(size = bytes), count + 1)
             }
         }
-        val totalItems = tasks.size
+        val tasks: List<PasteTaskItem> = prepared.map { it.item }
+        val counts: List<Int> = prepared.map { it.files }
+        val totalItems = counts.sum().coerceAtLeast(1)
         val totalBytes = tasks.fold(0L) { acc, item -> acc + item.size.coerceAtLeast(0L) }
+        var doneItems = 0
         var doneBytes = 0L
         var ok = 0
         var skipped = 0
@@ -717,26 +752,24 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
         var firstError: String? = null
         var wasCancelled = false
 
-        fun progress(
-            index: Int,
-            name: String,
-            currentBytes: Long,
-            currentTotal: Long,
-            includeCurrent: Boolean = true
-        ) {
+        fun emit(name: String, currentBytes: Long, currentTotal: Long, includeCurrent: Boolean) {
             val cur = currentBytes.coerceAtLeast(0L)
             report(
                 PasteProgress(
                     currentName = name,
                     currentBytes = cur,
                     currentTotal = currentTotal.coerceAtLeast(0L),
-                    doneItems = index,
+                    doneItems = doneItems.coerceIn(0, totalItems),
                     totalItems = totalItems,
                     doneBytes = doneBytes + if (includeCurrent) cur else 0L,
                     totalBytes = totalBytes
                 )
             )
         }
+
+        // Publish the recursive denominators before the first file is touched: the dialog
+        // and the notification must never show the old "one directory == one item" count.
+        emit("", 0L, 0L, false)
 
         for ((index, item) in tasks.withIndex()) {
             if (cancelled()) {
@@ -764,53 +797,89 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
                 val answer = withContext(Dispatchers.Main) { ask(item.name) }
                 if (answer == null || answer.decision == ConflictDecision.SKIP) {
                     skipped++
+                    // Skip the whole subtree at once; never double-credit files that a
+                    // partially traversed directory may already have reported.
+                    val expected = counts.subList(0, index + 1).sum()
+                    if (doneItems < expected) doneItems = expected
                     doneBytes += itemSize
-                    progress(index + 1, item.name, itemSize, itemSize, false)
+                    emit(item.name, itemSize, itemSize, false)
                     continue
                 }
             }
 
             var transferred = 0L
+            var activeName = item.name
+            fun emitHere(includeCurrent: Boolean = true) =
+                emit(activeName, transferred, itemSize, includeCurrent)
+
             val onBytes: (Long) -> Unit = { n ->
                 transferred += n
-                progress(index, item.name, transferred, itemSize)
+                emitHere()
                 if (cancelled()) throw PasteCancelledException()
+            }
+            // Called by every recursive route once per nested file. This is what makes the
+            // numerator advance while a big directory is being streamed, not only at the end.
+            val onFileDone: (String) -> Unit = { name ->
+                activeName = name
+                doneItems++
+                emitHere()
+            }
+            val onBulkDone: (Int) -> Unit = { n ->
+                doneItems += n
+                emitHere()
             }
             try {
                 when {
-                    bothLocal -> copyLocal(item, targetDir!!, spec.move, onBytes)
+                    bothLocal -> copyLocal(
+                        item, targetDir!!, spec.move, counts[index], onBytes, onFileDone, onBulkDone
+                    )
                     !src.local && !spec.targetLocal ->
-                        copyRemote(p!!, share, item, targetSmbDir, spec.move, overwrite, onBytes)
+                        copyRemote(
+                            p!!, share, item, targetSmbDir, spec.move, overwrite,
+                            onBytes, onFileDone
+                        )
                     src.local && !spec.targetLocal ->
-                        uploadOne(p!!, share, item, targetSmbDir, spec.move, overwrite, onBytes)
-                    else -> downloadOne(p!!, src.share, item, targetDir!!, spec.move, onBytes)
+                        uploadOne(
+                            p!!, share, item, targetSmbDir, spec.move, overwrite,
+                            onBytes, onFileDone
+                        )
+                    else -> downloadOne(p!!, src.share, item, targetDir!!, spec.move, onBytes, onFileDone)
                 }
                 ok++
+                doneItems++ // the top-level item itself (file or directory)
                 doneBytes += itemSize
-                progress(index + 1, item.name, itemSize, itemSize, false)
+                activeName = item.name
+                emitHere(false)
             } catch (_: PasteCancelledException) {
                 wasCancelled = true
                 break
             } catch (e: Exception) {
                 failed++
                 if (firstError == null) firstError = e.message ?: e.javaClass.simpleName
+                val expected = counts.subList(0, index + 1).sum()
+                if (doneItems < expected) doneItems = expected
                 doneBytes += itemSize
-                progress(index + 1, item.name, itemSize, itemSize, false)
+                activeName = item.name
+                emitHere(false)
             }
         }
         PasteSummary(ok, skipped, failed, firstError, wasCancelled)
     }
 
-    private fun dirSize(dir: File): Long {
+    /** Bounded (bytes, file count) walk of a local folder; mirrors SmbQueryOps.dirStats. */
+    private fun dirStats(dir: File): Pair<Long, Int> {
         var total = 0L
         var count = 0
         for (child in dir.walkTopDown()) {
+            // The recursive copiers skip the app's recycle-bin stubs; the estimate must skip
+            // exactly the same entries or the item counter can never reach its total.
+            if (child.name.startsWith(SmbQueryOps.TRASH_PREFIX)) continue
             if (child.isFile) {
                 total += child.length()
-                if (++count >= 5000) break
+                if (++count >= 20000) break
             }
         }
-        return total
+        return total to count
     }
 
     /** device -> device. Rename is tried first for CUT so it stays instantaneous on one volume. */
@@ -818,7 +887,10 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
         item: PasteTaskItem,
         target: File,
         move: Boolean,
-        onBytes: (Long) -> Unit
+        fileCount: Int,
+        onBytes: (Long) -> Unit,
+        onFileDone: (String) -> Unit,
+        onBulkDone: (Int) -> Unit
     ) {
         val src = File(item.path)
         if (!src.exists()) throw IllegalStateException("源文件不存在：${item.name}")
@@ -826,8 +898,8 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
         if (src.absolutePath == dest.absolutePath) {
             throw IllegalStateException("源和目标相同：${item.name}")
         }
-        // Copying a folder into one of its own descendants would make copyRecursively() walk
-        // the temp copy it is currently writing — an unbounded recursion.
+        // Copying a folder into one of its own descendants would make the recursive walk
+        // descend into the temp copy it is currently writing — an unbounded recursion.
         if (src.isDirectory) {
             val srcCanon = src.canonicalPath
             val targetCanon = target.canonicalPath
@@ -839,6 +911,8 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
         // renameTo() behaviour there is platform-dependent.
         if (move && !dest.exists() && src.renameTo(dest)) {
             onBytes(item.size)
+            // No per-file callbacks on this fast path; credit every nested file at once.
+            onBulkDone(fileCount - 1)
             return
         }
         // Write into a hidden temp file first so 取消 (or a broken pipe) cannot leave a
@@ -846,8 +920,7 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
         val tmp = File(target, ".naspart_${UUID.randomUUID()}")
         try {
             if (src.isDirectory) {
-                src.copyRecursively(tmp, overwrite = true)
-                onBytes(item.size)
+                copyLocalDir(src, tmp, onBytes, onFileDone)
             } else {
                 src.inputStream().use { input ->
                     tmp.outputStream().use { out ->
@@ -860,6 +933,7 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
                         }
                     }
                 }
+                // Top-level files are credited by the caller; onFileDone is for nested files.
             }
             if (dest.exists()) {
                 val gone = if (dest.isDirectory) dest.deleteRecursively() else dest.delete()
@@ -886,6 +960,36 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** Device -> device directory walk, reporting one completion per nested file. */
+    private fun copyLocalDir(
+        src: File,
+        dst: File,
+        onBytes: (Long) -> Unit,
+        onFileDone: (String) -> Unit
+    ) {
+        dst.mkdirs()
+        onBytes(0L) // cancellation heartbeat for empty folders
+        for (child in src.listFiles() ?: return) {
+            if (child.name.startsWith(SmbQueryOps.TRASH_PREFIX)) continue
+            if (child.isDirectory) {
+                copyLocalDir(child, File(dst, child.name), onBytes, onFileDone)
+            } else {
+                child.inputStream().use { input ->
+                    File(dst, child.name).outputStream().use { out ->
+                        val buf = ByteArray(1024 * 1024)
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n <= 0) break
+                            out.write(buf, 0, n)
+                            onBytes(n.toLong())
+                        }
+                    }
+                }
+                onFileDone(child.name)
+            }
+        }
+    }
+
     /** NAS -> NAS: recursive server-side copy; a CUT removes the source only after success. */
     private fun copyRemote(
         p: SmbConnectionPool,
@@ -894,7 +998,8 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
         targetSmbDir: String,
         move: Boolean,
         overwrite: Boolean,
-        onBytes: (Long) -> Unit
+        onBytes: (Long) -> Unit,
+        onFileDone: (String) -> Unit
     ) {
         val dest = smbJoin(targetSmbDir, item.name)
         if (item.isDirectory) {
@@ -906,7 +1011,7 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
         try {
             p.withShare(share) { ds ->
                 if (item.isDirectory) {
-                    copyRemoteDir(ds, item.path, dest, onBytes)
+                    copyRemoteDir(ds, item.path, dest, onBytes, onFileDone)
                 } else {
                     SmbWriteOps.copyFile(ds, item.path, dest, onBytes)
                 }
@@ -936,14 +1041,19 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
         ds: DiskShare,
         srcDir: String,
         dstDir: String,
-        onBytes: (Long) -> Unit
+        onBytes: (Long) -> Unit,
+        onFileDone: (String) -> Unit
     ) {
         SmbWriteOps.mkdirIfMissing(ds, dstDir)
         onBytes(0L) // also a cancellation heartbeat for empty folders / zero-byte files
         for (child in SmbQueryOps.list(ds, srcDir)) {
             val childDst = smbJoin(dstDir, child.name)
-            if (child.isDirectory) copyRemoteDir(ds, child.path, childDst, onBytes)
-            else SmbWriteOps.copyFile(ds, child.path, childDst, onBytes)
+            if (child.isDirectory) {
+                copyRemoteDir(ds, child.path, childDst, onBytes, onFileDone)
+            } else {
+                SmbWriteOps.copyFile(ds, child.path, childDst, onBytes)
+                onFileDone(child.name)
+            }
         }
     }
 
@@ -958,15 +1068,19 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
         targetSmbDir: String,
         move: Boolean,
         overwrite: Boolean,
-        onBytes: (Long) -> Unit
+        onBytes: (Long) -> Unit,
+        onFileDone: (String) -> Unit
     ) {
         val f = File(item.path)
         if (!f.exists()) throw IllegalStateException("源文件不存在：${item.name}")
         val dest = smbJoin(targetSmbDir, item.name)
         try {
             p.withShare(share) { ds ->
-                if (f.isDirectory) uploadDir(ds, f, dest, onBytes)
-                else SmbWriteOps.upload(ds, targetSmbDir, item.name, FileInputStream(f), onBytes)
+                if (f.isDirectory) {
+                    uploadDir(ds, f, dest, onBytes, onFileDone)
+                } else {
+                    SmbWriteOps.upload(ds, targetSmbDir, item.name, FileInputStream(f), onBytes)
+                }
             }
         } catch (e: PasteCancelledException) {
             if (!overwrite) {
@@ -988,15 +1102,25 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** Recursive device -> NAS upload; hidden files are kept, recycle-bin stubs are skipped. */
-    private fun uploadDir(ds: DiskShare, srcDir: File, dstDir: String, onBytes: (Long) -> Unit) {
+    private fun uploadDir(
+        ds: DiskShare,
+        srcDir: File,
+        dstDir: String,
+        onBytes: (Long) -> Unit,
+        onFileDone: (String) -> Unit
+    ) {
         SmbWriteOps.mkdirIfMissing(ds, dstDir)
         onBytes(0L)
         val children = srcDir.listFiles()
             ?.filter { !it.name.startsWith(SmbQueryOps.TRASH_PREFIX) }
             ?: return
         for (child in children) {
-            if (child.isDirectory) uploadDir(ds, child, smbJoin(dstDir, child.name), onBytes)
-            else SmbWriteOps.upload(ds, dstDir, child.name, FileInputStream(child), onBytes)
+            if (child.isDirectory) {
+                uploadDir(ds, child, smbJoin(dstDir, child.name), onBytes, onFileDone)
+            } else {
+                SmbWriteOps.upload(ds, dstDir, child.name, FileInputStream(child), onBytes)
+                onFileDone(child.name)
+            }
         }
     }
 
@@ -1007,13 +1131,14 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
         item: PasteTaskItem,
         target: File,
         move: Boolean,
-        onBytes: (Long) -> Unit
+        onBytes: (Long) -> Unit,
+        onFileDone: (String) -> Unit
     ) {
         val dest = File(target, item.name)
         if (item.isDirectory) {
             val existed = dest.exists()
             try {
-                downloadDir(p, share, item.path, dest, onBytes)
+                downloadDir(p, share, item.path, dest, onBytes, onFileDone)
                 if (move) {
                     p.withShare(share) { ds ->
                         SmbWriteOps.delete(
@@ -1046,7 +1171,8 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
         share: String,
         srcDir: String,
         dstDir: File,
-        onBytes: (Long) -> Unit
+        onBytes: (Long) -> Unit,
+        onFileDone: (String) -> Unit
     ) {
         dstDir.mkdirs()
         onBytes(0L)
@@ -1054,8 +1180,12 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
         val children = p.withShare(share) { ds -> SmbQueryOps.list(ds, srcDir) }
         for (child in children) {
             val childDest = File(dstDir, child.name)
-            if (child.isDirectory) downloadDir(p, share, child.path, childDest, onBytes)
-            else downloadFile(p, share, child.path, childDest, child.size, onBytes)
+            if (child.isDirectory) {
+                downloadDir(p, share, child.path, childDest, onBytes, onFileDone)
+            } else {
+                downloadFile(p, share, child.path, childDest, child.size, onBytes)
+                onFileDone(child.name)
+            }
         }
     }
 
@@ -1396,14 +1526,57 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** Read the head of a remote file for the thumbnail loader; uses the concurrent pool. */
-    suspend fun readHead(path: String, maxBytes: Int): ByteArray? = withContext(Dispatchers.IO) {
+    suspend fun readHead(
+        path: String,
+        maxBytes: Int,
+        cancelled: () -> Boolean = { false }
+    ): ByteArray? = withContext(Dispatchers.IO) {
         val share = _currentShare.value ?: return@withContext null
         val p = pool ?: return@withContext null
         try {
-            p.withShare(share) { SmbQueryOps.readHead(it, path, maxBytes) }
+            p.withShare(share) { SmbQueryOps.readHead(it, path, maxBytes, cancelled) }
         } catch (_: Exception) {
             null
+        } catch (_: OutOfMemoryError) {
+            null
         }
+    }
+
+    /**
+     * Thumbnail-only remote decode.
+     *
+     * JPEG/WebP data can be decoded from a truncated prefix, so those still cost one 320 KB
+     * READ. PNG (and GIF/WebP edge cases) cannot: Android's decoder needs the IEND chunk and
+     * returns null for a truncated byte array no matter how large the prefix is — that was the
+     * "all black tiles on a PNG folder over Tailscale" bug. Such files are downloaded once
+     * into the 4 MB-chunked cache and decoded from the complete local file. The cache is keyed
+     * by size + mtime, so the cost is paid once per version of the picture.
+     */
+    suspend fun loadThumbBitmap(
+        entry: SmbEntry,
+        cancelled: () -> Boolean = { false }
+    ): Bitmap? = withContext(Dispatchers.IO) {
+        // Videos keep the generic list icon: a frame grabber needs the whole file and would
+        // turn a fast folder browse into gigabytes of SMB traffic over Tailscale.
+        if (ThumbnailLoader.isVideo(entry.name)) return@withContext null
+        val share = _currentShare.value ?: return@withContext null
+        if (cancelled()) return@withContext null
+        val name = entry.name.lowercase()
+        if (name.endsWith(".jpg") || name.endsWith(".jpeg")) {
+            val first = readHead(entry.path, 320 * 1024, cancelled)
+            if (first != null) {
+                val bmp = ThumbnailLoader.decode(first, 320)
+                if (bmp != null) return@withContext bmp
+            }
+        }
+        if (cancelled()) return@withContext null
+        // No global reconnect here: a failed thumbnail must never tear down the pool used by
+        // the listing / gallery at the same time.
+        val file = fetchToCache(
+            share, entry, cancelled = cancelled, allowReconnect = false
+        ) ?: return@withContext null
+        if (cancelled()) return@withContext null
+        ThumbnailLoader.decodeFile(file.absolutePath, 320)
     }
 
     // ---- text files ---------------------------------------------------------------------
@@ -1677,83 +1850,115 @@ class BrowserViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    private fun cacheTarget(share: String, entry: SmbEntry): File {
+        val extDir = getApplication<Application>().getExternalFilesDir(null)
+            ?: getApplication<Application>().cacheDir
+        return File(extDir, ".nasopen/$share/${entry.path}")
+    }
+
+    private fun cacheStamp(entry: SmbEntry): String = "${entry.size}|${entry.lastModified}"
+
+    /** Return the verified local copy only when it exists — never download. */
+    fun cachedFileFor(share: String, entry: SmbEntry): File? {
+        val target = cacheTarget(share, entry)
+        val meta = File(target.parentFile, "${target.name}.meta")
+        return try {
+            if (target.exists() && target.length() > 0L && meta.readText() == cacheStamp(entry)) {
+                target
+            } else null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     /**
      * Download a single entry into the app's private cache (`.nasopen/<share>/<path>`) and return
      * the local [File]. A sibling `.meta` file records the remote size + modification time; a
      * file replaced on the NAS under the SAME name must never resolve to the stale local copy.
      */
-    suspend fun fetchToCache(share: String, entry: SmbEntry): File? = withContext(Dispatchers.IO) {
-        val extDir = getApplication<Application>().getExternalFilesDir(null)
-            ?: getApplication<Application>().cacheDir
-        val target = File(extDir, ".nasopen/$share/${entry.path}")
-        val meta = File(target.parentFile, "${target.name}.meta")
-        val stamp = "${entry.size}|${entry.lastModified}"
-        val usable = try {
-            target.exists() && target.length() > 0L && meta.readText() == stamp
-        } catch (_: Exception) {
-            false
-        }
-        if (usable) return@withContext target
+    suspend fun fetchToCache(
+        share: String,
+        entry: SmbEntry,
+        cancelled: () -> Boolean = { false },
+        allowReconnect: Boolean = true
+    ): File? {
+        // A gallery prefetch and a page resolve often ask for the same file at once. Serialize
+        // per file so they cannot clobber each other's .tmp / target rename.
+        val lock = fetchLocks.computeIfAbsent("$share|${entry.path}") { Mutex() }
+        return lock.withLock {
+            withContext(Dispatchers.IO) {
+                val target = cacheTarget(share, entry)
+                val meta = File(target.parentFile, "${target.name}.meta")
+                val stamp = cacheStamp(entry)
+                if (cachedFileFor(share, entry) != null) return@withContext target
 
-        target.parentFile?.mkdirs()
-        val tmp = File(target.parentFile, "${target.name}.tmp")
-        try { tmp.delete() } catch (_: Exception) {}
+                target.parentFile?.mkdirs()
+                val tmp = File(target.parentFile, "${target.name}.tmp")
+                try { tmp.delete() } catch (_: Exception) {}
 
-        val fetch: () -> Boolean = fetch@{
-            val p = pool ?: return@fetch false
-            try {
-                p.withShare(share) { ds ->
-                    val file = ds.openFile(
-                        toSmbPath(entry.path),
-                        EnumSet.of(AccessMask.GENERIC_READ),
-                        EnumSet.of(FileAttributes.FILE_ATTRIBUTE_NORMAL),
-                        EnumSet.of(SMB2ShareAccess.FILE_SHARE_READ),
-                        SMB2CreateDisposition.FILE_OPEN,
-                        EnumSet.of(SMB2CreateOptions.FILE_NON_DIRECTORY_FILE)
-                    )
+                val fetch: () -> Boolean = fetch@{
+                    val p = pool ?: return@fetch false
+                    var aborted = false
                     try {
-                        tmp.outputStream().use { out ->
-                            val buf = ByteArray(READ_BUF)
-                            var offset = 0L
-                            while (true) {
-                                val n = file.read(buf, offset)
-                                if (n <= 0) break
-                                out.write(buf, 0, n)
-                                offset += n
+                        p.withShare(share) { ds ->
+                            val file = ds.openFile(
+                                toSmbPath(entry.path),
+                                EnumSet.of(AccessMask.GENERIC_READ),
+                                EnumSet.of(FileAttributes.FILE_ATTRIBUTE_NORMAL),
+                                EnumSet.of(SMB2ShareAccess.FILE_SHARE_READ),
+                                SMB2CreateDisposition.FILE_OPEN,
+                                EnumSet.of(SMB2CreateOptions.FILE_NON_DIRECTORY_FILE)
+                            )
+                            try {
+                                tmp.outputStream().use { out ->
+                                    val buf = ByteArray(READ_BUF)
+                                    var offset = 0L
+                                    while (true) {
+                                        if (cancelled()) {
+                                            aborted = true
+                                            break
+                                        }
+                                        val n = file.read(buf, offset)
+                                        if (n <= 0) break
+                                        out.write(buf, 0, n)
+                                        offset += n
+                                    }
+                                }
+                            } finally {
+                                try { file.close() } catch (_: Exception) {}
                             }
                         }
-                    } finally {
-                        try { file.close() } catch (_: Exception) {}
+                        if (aborted) return@fetch false
+                        true
+                    } catch (_: Exception) {
+                        false
                     }
                 }
-                true
-            } catch (_: Exception) {
-                false
+
+                var ok = fetch()
+                if (!ok && !cancelled() && allowReconnect && reconnect()) ok = fetch()
+                if (!ok) {
+                    tmp.delete()
+                    return@withContext null
+                }
+                // Only a complete download becomes a valid cache entry, then stamp its version.
+                if (target.exists() && !target.delete()) {
+                    tmp.delete()
+                    return@withContext null
+                }
+                if (!tmp.renameTo(target)) {
+                    tmp.delete()
+                    return@withContext null
+                }
+                try {
+                    meta.writeText(stamp)
+                } catch (_: Exception) {
+                    target.delete()
+                    return@withContext null
+                }
+                target
             }
         }
-
-        var ok = fetch()
-        if (!ok && reconnect()) ok = fetch()
-        if (!ok) {
-            tmp.delete()
-            return@withContext null
-        }
-        // Only a complete download becomes a valid cache entry, then stamp its version.
-        if (target.exists() && !target.delete()) {
-            tmp.delete()
-            return@withContext null
-        }
-        if (!tmp.renameTo(target)) {
-            tmp.delete()
-            return@withContext null
-        }
-        try {
-            meta.writeText(stamp)
-        } catch (_: Exception) {
-            target.delete()
-            return@withContext null
-        }
-        target
     }
 
     fun clearOpenResult() { _openResult.value = null }

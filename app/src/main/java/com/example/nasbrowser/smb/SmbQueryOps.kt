@@ -65,8 +65,12 @@ object SmbQueryOps {
     /** Public listing used by the recursive copy engine (trash entries stay hidden). */
     fun list(ds: DiskShare, path: String): List<SmbEntry> = entries(ds, path)
 
-    /** Bounded recursive byte count of a remote folder, for honest paste progress totals. */
-    fun dirSize(ds: DiskShare, path: String, limit: Int = 5000): Long {
+    /**
+     * Bounded recursive byte + file count of a remote folder. One traversal feeds both the
+     * byte total and the file count shown in the paste progress dialog, so they can never
+     * disagree with each other.
+     */
+    fun dirStats(ds: DiskShare, path: String, limit: Int = 20000): Pair<Long, Int> {
         var total = 0L
         var files = 0
         val stack = ArrayDeque<String>()
@@ -82,8 +86,12 @@ object SmbQueryOps {
                 }
             }
         }
-        return total
+        return total to files
     }
+
+    /** Backwards-compatible byte-only wrapper. */
+    fun dirSize(ds: DiskShare, path: String, limit: Int = 20000): Long =
+        dirStats(ds, path, limit).first
 
     /** FS_FULL_SIZE_INFORMATION. Some servers reject it; in that case the UI just hides the bar. */
     fun diskSpace(ds: DiskShare): DiskSpace? = try {
@@ -212,17 +220,24 @@ object SmbQueryOps {
      * larger than that used to arrive truncated and Android decoded only its top strip. Loop
      * until EOF or the budget is exhausted so a JPEG/PNG is always complete.
      */
-    fun readHead(ds: DiskShare, path: String, maxBytes: Int): ByteArray {
+    fun readHead(
+        ds: DiskShare,
+        path: String,
+        maxBytes: Int,
+        cancelled: () -> Boolean = { false }
+    ): ByteArray {
         if (maxBytes <= 0) return ByteArray(0)
         val f = ds.openFile(
             smbPath(path), readMasks, normalAttrs, readShare,
             SMB2CreateDisposition.FILE_OPEN, fileOpts
         )
         return try {
-            val out = java.io.ByteArrayOutputStream()
-            val buf = ByteArray(256 * 1024)
+            val out = java.io.ByteArrayOutputStream(minOf(maxBytes, 1024 * 1024))
+            // 1 MB per READ matches the negotiated SMB 3.1.1 buffer. On a high-latency
+            // Tailscale link the old 256 KB chunks cost ~4x more round-trips per photo.
+            val buf = ByteArray(minOf(1024 * 1024, maxBytes.coerceAtLeast(1)))
             var total = 0
-            while (total < maxBytes) {
+            while (total < maxBytes && !cancelled()) {
                 val n = f.read(buf, total.toLong())
                 if (n <= 0) break
                 val take = minOf(n, maxBytes - total)

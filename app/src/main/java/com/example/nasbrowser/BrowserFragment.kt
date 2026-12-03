@@ -104,6 +104,14 @@ class BrowserFragment : Fragment(), PageActions {
 
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         super.onViewCreated(view, savedInstanceState)
+        // A picture deleted inside the gallery must not linger in the listing below.
+        parentFragmentManager.setFragmentResultListener(
+            ImageViewerFragment.REQUEST_GALLERY_CHANGED, viewLifecycleOwner
+        ) { _, result ->
+            if (result.getBoolean(ImageViewerFragment.KEY_DELETED, false) &&
+                !result.getBoolean(ImageViewerFragment.KEY_LOCAL_SOURCE, false)
+            ) vm.reload()
+        }
         pinnedSet = FileOps.pinned(requireContext())
         rebuildAdapter()
 
@@ -332,9 +340,10 @@ class BrowserFragment : Fragment(), PageActions {
         selecting = false
         rangeMode = false
         rangeAnchor = -1
-        binding.selectionBar.visibility = View.GONE
-        adapter.setSelected(emptySet())
         host?.publishSelection(null)
+        if (_binding == null) return
+        binding.selectionBar.visibility = View.GONE
+        if (::adapter.isInitialized) adapter.setSelected(emptySet())
     }
 
     // ---- list rendering -----------------------------------------------------------------
@@ -363,7 +372,8 @@ class BrowserFragment : Fragment(), PageActions {
             onLongPress = { toggleSelect(it) },
             onOpen = { openMedia(it) },
             loadThumb = { e, iv -> loadThumb(e, iv) },
-            cutKeys = { FileClipboard.cutKeys() }
+            cutKeys = { FileClipboard.cutKeys() },
+            videoThumbnails = false
         )
         adapter.setSelected(vm.visibleSelection.value.keys)
         binding.recycler.adapter = adapter
@@ -403,24 +413,33 @@ class BrowserFragment : Fragment(), PageActions {
     }
 
     private fun loadThumb(e: SmbEntry, target: ImageView) {
+        // Video tiles on a share keep the generic icon: decoding one over Tailscale would
+        // require downloading the entire file, which is far too expensive during browsing.
+        if (ThumbnailLoader.isVideo(e.name)) return
         val key = "${vm.shareName()}|${e.path}|${e.lastModified}|${e.size}"
         target.tag = key
-        ThumbnailLoader.get(key)?.let {
+        ThumbnailLoader.peek(key)?.let {
             target.scaleType = ImageView.ScaleType.CENTER_CROP
             target.setImageBitmap(it)
             return
         }
         viewLifecycleOwner.lifecycleScope.launch(Dispatchers.IO) {
-            // Read the WHOLE image; even a large photo gets a 12 MB budget before truncation.
-            val budget = if (e.size in 1..12L * 1024 * 1024) e.size.toInt() else 12 * 1024 * 1024
-            val bytes = vm.readHead(e.path, budget)
-            val bmp = bytes?.let { ThumbnailLoader.decode(it, 320) }
-            if (bmp != null) ThumbnailLoader.put(key, bmp)
-            withContext(Dispatchers.Main) {
-                if (target.tag == key && bmp != null && _binding != null) {
-                    target.scaleType = ImageView.ScaleType.CENTER_CROP
-                    target.setImageBitmap(bmp)
+            try {
+                // Memory -> disk -> a bounded, staged SMB read. A recycled row drops its
+                // in-flight read as soon as its tag changes, so a fast fling cannot queue
+                // dozens of 12 MB requests behind the same 4-connection pool.
+                val bmp = ThumbnailLoader.get(key) ?: ThumbnailLoader.withSlot(key) {
+                    vm.loadThumbBitmap(e) { target.tag != key }
+                } ?: return@launch
+                ThumbnailLoader.put(key, bmp)
+                withContext(Dispatchers.Main) {
+                    if (target.tag == key && isAdded && _binding != null) {
+                        target.scaleType = ImageView.ScaleType.CENTER_CROP
+                        target.setImageBitmap(bmp)
+                    }
                 }
+            } catch (_: Exception) {
+            } catch (_: OutOfMemoryError) {
             }
         }
     }
@@ -892,9 +911,14 @@ class BrowserFragment : Fragment(), PageActions {
             .setMessage(getString(R.string.confirm_delete, "${list.size} 项"))
             .setPositiveButton(R.string.ok) { _, _ ->
                 vm.deleteEntries(list) { err ->
+                    // A slow batch can outlive the tab that started it; touching requireContext()
+                    // or binding after detachment was the crash users saw on Tailscale.
+                    if (!isAdded || _binding == null) return@deleteEntries
                     if (err == null) {
                         clearSelection()
-                        Toast.makeText(requireContext(), R.string.deleted_to_recycle, Toast.LENGTH_SHORT).show()
+                        Toast.makeText(
+                            requireContext(), R.string.deleted_to_recycle, Toast.LENGTH_SHORT
+                        ).show()
                     } else reportResult(err)
                 }
             }
@@ -998,9 +1022,11 @@ class BrowserFragment : Fragment(), PageActions {
     }
 
     private fun reportResult(err: Throwable?) {
+        if (!isAdded || context == null) return
         val msg = if (err == null) getString(R.string.op_done)
         else getString(R.string.op_failed, err.message ?: err.javaClass.simpleName)
-        Toast.makeText(requireContext(), msg, Toast.LENGTH_LONG).show()
+        try { Toast.makeText(requireContext(), msg, Toast.LENGTH_LONG).show() }
+        catch (_: Exception) {}
     }
 
     private fun displayName(uri: Uri): String? = try {

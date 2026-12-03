@@ -4,9 +4,9 @@ package com.example.nasbrowser.util
  * Windows-style file clipboard shared by every window/tab of the app.
  *
  * 复制 / 剪切 only stage the current selection here; the real copy / move is deferred until the
- * user navigates into another directory and taps 粘贴. A paste job clears the clipboard when it
- * finishes (success, skip, failure or 取消), which restores the normal bottom toolbar, exactly
- * like ES. 取消 in the three-button bar also clears it.
+ * user navigates into another directory and taps 粘贴. A paste job consumes the clipboard as soon
+ * as it starts (the job owns a snapshot), which restores the normal bottom toolbar right away —
+ * even if the user hides the progress dialog and keeps browsing. 取消 also clears it.
  */
 enum class ClipMode { COPY, CUT }
 
